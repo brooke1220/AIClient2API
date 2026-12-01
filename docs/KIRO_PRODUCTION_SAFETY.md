@@ -61,6 +61,8 @@
 
 管理后台的“配置管理 → Kiro 模型与凭证”支持修改 `KIRO_DYNAMIC_MODELS`、`KIRO_MODEL_CACHE_TTL_MS`、`KIRO_REFRESH_AHEAD_MINUTES`、`KIRO_REFRESH_JITTER_MS` 和 `KIRO_REFRESH_WAIT_TIMEOUT_MS`。保存后自动重载；节点同名配置优先。后台保存会保留原配置文件中未编辑的字段，运行时账号池等内部状态不会写入配置文件。原文件无法读取或不是有效 JSON 对象时，保存失败并保留原文件。
 
+可在“配置管理 → 日志设置 → Kiro 请求追踪”启用 `KIRO_REQUEST_TRACE`（默认关闭）。点击“保存配置”后自动重载；将日志级别设为 `info` 或 `debug` 后，可在“实时日志”中查看后续请求的 `[Kiro Trace]`。
+
 | 配置 | 默认值 | 说明 |
 | --- | ---: | --- |
 | `KIRO_CC_BUFFERED` | false | CC 端点显式开启整段缓冲，起始事件使用最终输入与缓存计数；代价是首字要等上游完成。节点配置优先。 |

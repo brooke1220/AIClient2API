@@ -507,7 +507,7 @@ docker compose -f docker/docker-compose.build.yml up -d --build
 #### Kiro 扩展思考 (Claude 模型)
 AIClient2API 在 `claude-kiro-oauth` 的 Claude 兼容接口 (`/v1/messages`) 和 OpenAI 兼容接口 (`/v1/chat/completions`) 上按模型适配思考请求。Opus 5.5 和 Sonnet 5.5 使用 Kiro 的原生常开思考和结构化 `output_config.effort`，任何模式下都不附加网关的旧版 `<thinking_mode>` 提示。支持 `thinking.type` 的模型在 `auto` 模式下使用显式原生控制，其余需要兼容提示的 Claude 模型仍可使用 XML。
 
-遇到 `REASONING_EXTRACTION` 时，先确认请求经过 AIClient2API 的 `claude-kiro-oauth` 路由，再用 Claude Code 显示的 Message ID 在 AIClient2API 日志中查找 `Upstream refusal`。启用 `KIRO_REQUEST_TRACE: true` 后，可按 `messageId` 查看尝试序号 `attempt`、结果 `refused`、`refusalCategory` 和 `requestShape`。`requestShape` 只记录进入 Kiro 适配层的 system 块数、签名/不透明思考块数，以及序列化前后的结构计数，不记录提示词、签名、工具参数或结果正文。每次 Claude Code 重新发出的请求会生成新的 Message ID。若前置网关改写了 Message ID，可用时间、模型和用量关联两侧日志。网关保留已确认的上游拒绝，不把它当成网络错误重试。
+遇到 `REASONING_EXTRACTION` 时，先确认请求经过 AIClient2API 的 `claude-kiro-oauth` 路由，再用 Claude Code 显示的 Message ID 在 AIClient2API 日志中查找 `Upstream refusal`。在后台 **配置管理 → 日志设置 → Kiro 请求追踪** 打开开关并保存（即 `KIRO_REQUEST_TRACE: true`），可按 `messageId` 查看尝试序号 `attempt`、结果 `refused`、`refusalCategory` 和 `requestShape`。`requestShape` 只记录进入 Kiro 适配层的 system 块数、签名/不透明思考块数，以及序列化前后的结构计数，不记录提示词、签名、工具参数或结果正文。每次 Claude Code 重新发出的请求会生成新的 Message ID。若前置网关改写了 Message ID，可用时间、模型和用量关联两侧日志。网关保留已确认的上游拒绝，不把它当成网络错误重试。
 
 当前 `GenerateAssistantResponse` 路径仍把客户端 system 放在首条用户输入前，多块 system 按原顺序保留段落边界。有效工具结果保持结构化，历史中无法与前一个助手轮次配对的结果保留为带状态的文本。返回客户端的原生签名思考块原样传递；旧路径不把客户端回传的 `thinking` 或 `redacted_thinking` 转成普通文本，也不把未验证来源的签名跨端点转发。
 

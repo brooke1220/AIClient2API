@@ -541,6 +541,14 @@
                         </label>
                     </div>
                 </div>
+                <div class="form-group">
+                    <label for="kiroRequestTrace" data-i18n="config.log.kiroRequestTrace">Kiro 请求追踪</label>
+                    <label class="toggle-switch">
+                        <input type="checkbox" id="kiroRequestTrace" role="switch" aria-describedby="kiroRequestTraceNote">
+                        <span class="toggle-slider"></span>
+                    </label>
+                    <small id="kiroRequestTraceNote" class="form-text" data-i18n="config.log.kiroRequestTraceNote">开启后可在 info 或 debug 日志中查看 [Kiro Trace]，用于排查请求耗时和上游拒绝。不记录提示词、凭证或工具正文。</small>
+                </div>
                 <hr>
                 <div class="form-row">
                     <div class="form-group">

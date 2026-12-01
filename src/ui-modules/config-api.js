@@ -29,12 +29,13 @@ function parseKiroSettings(config) {
         if (!choices.includes(config[field])) throw new Error(`${field} must be one of: ${choices.join(', ')}`);
         settings[field] = config[field];
     }
-    if (config.KIRO_DYNAMIC_MODELS !== undefined) {
-        const value = config.KIRO_DYNAMIC_MODELS;
+    for (const field of ['KIRO_DYNAMIC_MODELS', 'KIRO_REQUEST_TRACE']) {
+        const value = config[field];
+        if (value === undefined) continue;
         if (typeof value !== 'boolean' && !(typeof value === 'string' && /^(true|false)$/i.test(value))) {
-            throw new Error('KIRO_DYNAMIC_MODELS must be a boolean');
+            throw new Error(`${field} must be a boolean`);
         }
-        settings.KIRO_DYNAMIC_MODELS = parseBooleanConfig(value);
+        settings[field] = parseBooleanConfig(value);
     }
     for (const [field, allowZero, integer, max] of [
         ['KIRO_MODEL_CACHE_TTL_MS', true, true, Number.MAX_SAFE_INTEGER],
@@ -161,6 +162,7 @@ export async function handleGetConfig(req, res, currentConfig) {
         CRON_NEAR_MINUTES: currentConfig.CRON_NEAR_MINUTES,
         CRON_REFRESH_TOKEN: currentConfig.CRON_REFRESH_TOKEN,
         KIRO_DYNAMIC_MODELS: currentConfig.KIRO_DYNAMIC_MODELS === true,
+        KIRO_REQUEST_TRACE: currentConfig.KIRO_REQUEST_TRACE === true,
         KIRO_MODEL_CACHE_TTL_MS: currentConfig.KIRO_MODEL_CACHE_TTL_MS ?? 300000,
         KIRO_REFRESH_AHEAD_MINUTES: currentConfig.KIRO_REFRESH_AHEAD_MINUTES ?? 10,
         KIRO_REFRESH_JITTER_MS: currentConfig.KIRO_REFRESH_JITTER_MS ?? 30000,
@@ -479,6 +481,7 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                 CRON_NEAR_MINUTES: currentConfig.CRON_NEAR_MINUTES,
                 CRON_REFRESH_TOKEN: currentConfig.CRON_REFRESH_TOKEN,
                 KIRO_DYNAMIC_MODELS: currentConfig.KIRO_DYNAMIC_MODELS,
+                KIRO_REQUEST_TRACE: currentConfig.KIRO_REQUEST_TRACE,
                 KIRO_MODEL_CACHE_TTL_MS: currentConfig.KIRO_MODEL_CACHE_TTL_MS,
                 KIRO_REFRESH_AHEAD_MINUTES: currentConfig.KIRO_REFRESH_AHEAD_MINUTES,
                 KIRO_REFRESH_JITTER_MS: currentConfig.KIRO_REFRESH_JITTER_MS,

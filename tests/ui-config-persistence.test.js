@@ -33,6 +33,7 @@ describe('management configuration persistence', () => {
     let tempDir, configPath, config, originalConfig;
     const settings = {
         KIRO_DYNAMIC_MODELS: true,
+        KIRO_REQUEST_TRACE: true,
         KIRO_MODEL_CACHE_TTL_MS: 120000,
         KIRO_REFRESH_AHEAD_MINUTES: 2.5,
         KIRO_REFRESH_JITTER_MS: 1234,
@@ -94,14 +95,15 @@ describe('management configuration persistence', () => {
         expect(manager.initializeProviderStatus).toHaveBeenCalledWith(true);
     });
 
-    test('disabling discovery and setting zero cache and jitter survive a second save', async () => {
+    test('disabling discovery and tracing and setting zero cache and jitter survive a second save', async () => {
         expect((await save(settings)).statusCode).toBe(200);
-        const disabled = { KIRO_DYNAMIC_MODELS: false, KIRO_MODEL_CACHE_TTL_MS: 0, KIRO_REFRESH_JITTER_MS: 0 };
+        const disabled = { KIRO_DYNAMIC_MODELS: false, KIRO_REQUEST_TRACE: false, KIRO_MODEL_CACHE_TTL_MS: 0, KIRO_REFRESH_JITTER_MS: 0 };
         expect((await save(disabled)).statusCode).toBe(200);
         expect(await readSaved()).toMatchObject({ ...settings, ...disabled });
         const page = response();
         await handleGetConfig({}, page, config);
         expect(page.body).toMatchObject(disabled);
+        expect(await initializeConfig([], configPath)).toMatchObject(disabled);
     });
 
     test('returns usable defaults without exposing provider secrets or runtime state', async () => {
@@ -111,6 +113,7 @@ describe('management configuration persistence', () => {
         await handleGetConfig({}, page, config);
         expect(page.body).toMatchObject({
             KIRO_DYNAMIC_MODELS: false, KIRO_MODEL_CACHE_TTL_MS: 300000,
+            KIRO_REQUEST_TRACE: false,
             KIRO_REFRESH_AHEAD_MINUTES: 10, KIRO_REFRESH_JITTER_MS: 30000,
             KIRO_REFRESH_WAIT_TIMEOUT_MS: 15000,
             KIRO_PROMPT_CACHE_MODE: 'off', KIRO_PROMPT_CACHE_POLICY: 'auto',
@@ -212,6 +215,7 @@ describe('management configuration persistence', () => {
 
     test.each([
         ['KIRO_DYNAMIC_MODELS', 'invalid'], ['KIRO_DYNAMIC_MODELS', null],
+        ['KIRO_REQUEST_TRACE', 'on'], ['KIRO_REQUEST_TRACE', null], ['KIRO_REQUEST_TRACE', 1],
         ['KIRO_MODEL_CACHE_TTL_MS', -1], ['KIRO_MODEL_CACHE_TTL_MS', null],
         ['KIRO_MODEL_CACHE_TTL_MS', ''], ['KIRO_MODEL_CACHE_TTL_MS', 1.5],
         ['KIRO_REFRESH_AHEAD_MINUTES', 0], ['KIRO_REFRESH_AHEAD_MINUTES', -1],

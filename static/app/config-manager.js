@@ -671,6 +671,7 @@ async function loadConfiguration() {
         const logIncludeTimestampEl = document.getElementById('logIncludeTimestamp');
         const logMaxFileSizeEl = document.getElementById('logMaxFileSize');
         const logMaxFilesEl = document.getElementById('logMaxFiles');
+        const kiroRequestTraceEl = document.getElementById('kiroRequestTrace');
         
         if (logEnabledEl) logEnabledEl.checked = data.LOG_ENABLED !== false;
         if (logOutputModeEl) logOutputModeEl.value = data.LOG_OUTPUT_MODE || 'all';
@@ -680,6 +681,7 @@ async function loadConfiguration() {
         if (logIncludeTimestampEl) logIncludeTimestampEl.checked = data.LOG_INCLUDE_TIMESTAMP !== false;
         if (logMaxFileSizeEl) logMaxFileSizeEl.value = data.LOG_MAX_FILE_SIZE || 10485760;
         if (logMaxFilesEl) logMaxFilesEl.value = data.LOG_MAX_FILES || 10;
+        if (kiroRequestTraceEl) kiroRequestTraceEl.checked = data.KIRO_REQUEST_TRACE === true;
         
         // TLS Sidecar 配置
         const tlsSidecarEnabledEl = document.getElementById('tlsSidecarEnabled');
@@ -910,6 +912,8 @@ async function saveConfiguration(options = {}) {
     config.LOG_INCLUDE_TIMESTAMP = document.getElementById('logIncludeTimestamp')?.checked !== false;
     config.LOG_MAX_FILE_SIZE = parseInt(document.getElementById('logMaxFileSize')?.value || 10485760);
     config.LOG_MAX_FILES = parseInt(document.getElementById('logMaxFiles')?.value || 10);
+    const kiroRequestTraceEl = document.getElementById('kiroRequestTrace');
+    if (kiroRequestTraceEl) config.KIRO_REQUEST_TRACE = kiroRequestTraceEl.checked;
     
     // TLS Sidecar 配置
     config.TLS_SIDECAR_ENABLED = document.getElementById('tlsSidecarEnabled')?.checked || false;

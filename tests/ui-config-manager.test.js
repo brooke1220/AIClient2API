@@ -28,6 +28,7 @@ describe('Kiro management form', () => {
         elements = new Map([
             ['modelProvider', { querySelectorAll: () => [provider], appendChild: jest.fn() }],
             ['kiroDynamicModels', { checked: false }],
+            ['kiroRequestTrace', { checked: false }],
             ['kiroModelCacheTtlMs', { value: '300000', focus: jest.fn() }],
             ['kiroRefreshAheadMinutes', { value: '10', focus: jest.fn() }],
             ['kiroRefreshJitterMs', { value: '30000', focus: jest.fn() }],
@@ -94,19 +95,34 @@ describe('Kiro management form', () => {
 
     test('uses defaults for missing settings while retaining an explicitly disabled switch', async () => {
         elements.get('kiroDynamicModels').checked = true;
+        elements.get('kiroRequestTrace').checked = true;
         for (const [id, input] of elements) {
-            if (id.startsWith('kiro') && id !== 'kiroDynamicModels') input.value = '';
+            if (id.startsWith('kiro') && 'value' in input) input.value = '';
         }
         await loadConfiguration();
         await saveConfiguration();
         expect(apiClient.post).toHaveBeenCalledWith('/config', expect.objectContaining({
             KIRO_DYNAMIC_MODELS: false, KIRO_MODEL_CACHE_TTL_MS: 300000,
+            KIRO_REQUEST_TRACE: false,
             KIRO_REFRESH_AHEAD_MINUTES: 10, KIRO_REFRESH_JITTER_MS: 30000,
             KIRO_REFRESH_WAIT_TIMEOUT_MS: 15000,
             KIRO_PROMPT_CACHE_MODE: 'off', KIRO_PROMPT_CACHE_POLICY: 'auto',
             KIRO_PROMPT_CACHE_DEFAULT_TTL_MS: 300000, KIRO_PROMPT_CACHE_MAX_ENTRIES: 65536,
             KIRO_PROMPT_CACHE_MIN_TOKENS_BY_MODEL: {}
         }));
+    });
+
+    test.each([true, false])('saves the Kiro request trace switch as %s and reloads', async enabled => {
+        const input = elements.get('kiroRequestTrace');
+        input.checked = enabled;
+        apiClient.get.mockResolvedValue({ KIRO_REQUEST_TRACE: !enabled });
+        await loadConfiguration();
+        expect(input.checked).toBe(!enabled);
+
+        input.checked = enabled;
+        await saveConfiguration();
+        expect(apiClient.post).toHaveBeenNthCalledWith(1, '/config', expect.objectContaining({ KIRO_REQUEST_TRACE: enabled }));
+        expect(apiClient.post).toHaveBeenNthCalledWith(2, '/reload-config');
     });
 
     test('loads all cache controls, converts seconds and preserves exact model overrides', async () => {
