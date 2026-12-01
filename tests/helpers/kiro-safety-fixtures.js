@@ -55,3 +55,5 @@ export function response() {
     value.end = jest.fn(() => { value.writableEnded = true; });
     return value;
 }
+// Wire key used by the editor's feature-configuration response for system_field_injection.
+export const systemFieldFeatureKey = '2baac88264069c460f17175771938783595b0a429862b257a97735a0c6e7c03a';

@@ -55,6 +55,27 @@ export function buildKiroCreateResponseBody(request, placeholderToolName) {
     };
 }
 
+// Match the editor's prompt placement when its system field is disabled.
+export function placeCreateResponseInstructionsInInput(request) {
+    const { instructions, input, ...fields } = request;
+    const [first, ...rest] = input;
+    if (first?.role !== 'user') {
+        return { ...fields, input: [{ role: 'user', content: instructions }, ...input] };
+    }
+    const content = typeof first.content === 'string'
+        ? `${instructions}\n\n${first.content}`
+        : [{ type: 'input_text', text: instructions }, ...first.content];
+    return { ...fields, input: [{ ...first, content }, ...rest] };
+}
+
+export function isCreateResponseInstructionsDisabled(body) {
+    let response;
+    try { response = typeof body === 'string' ? JSON.parse(body) : body; } catch { return false; }
+    const error = response?.error;
+    return error?.type === 'invalid_request' && error.code === 'unsupported_parameter' && error.param === 'instructions'
+        && typeof error.message === 'string' && /^systemPrompt field is not enabled for this user\.?$/i.test(error.message.trim());
+}
+
 /** Preserve only provider-signed or opaque redacted history, never unsigned thinking text. */
 export function buildCreateResponseReasoningItems(content) {
     if (!Array.isArray(content)) return [];

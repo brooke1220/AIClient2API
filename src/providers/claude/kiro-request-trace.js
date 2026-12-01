@@ -81,10 +81,12 @@ export function createKiroRequestTrace(service, model, options, placeholderToolN
     let placeholderOpen = false;
     let finished = false;
     return {
-        requestShape(input, wire) {
+        requestShape(input, wire, instructionsInInput = false) {
             record.operation = Array.isArray(wire.input) ? 'CreateResponse' : 'GenerateAssistantResponse';
             record.requestShape = summarizeRequestShape(input, wire);
+            if (instructionsInInput) record.requestShape.wireInstructionsInInput = true;
         },
+        instructionsRejected() { record.instructionsRejected = true; },
         headers() { record.headersMs ??= sinceOrigin(); },
         accept(event) {
             if (['content', 'reasoning', 'toolUse'].includes(event.type)) record.firstEventMs ??= Math.round(performance.now() - started);

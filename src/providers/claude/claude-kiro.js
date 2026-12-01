@@ -1,4 +1,5 @@
-import { buildCreateResponseReasoningItems, buildKiroCreateResponseBody, KiroCreateResponseStream } from './kiro-create-response.js';
+import { buildCreateResponseReasoningItems, buildKiroCreateResponseBody, isCreateResponseInstructionsDisabled,
+    KiroCreateResponseStream, placeCreateResponseInstructionsInInput } from './kiro-create-response.js';
 import { KiroModelCache, kiroModelCapabilityScope } from './kiro-model-cache.js';
 import { readKiroTokenUsage, readKiroMetering, readKiroRefusalDetails, isKiroReasoningExtraction } from './kiro-response-metadata.js';
 import { applyKiroErrorPolicy, kiroErrorReason, kiroThrottleLogDetail } from './kiro-error-policy.js';
@@ -25,7 +26,7 @@ import { atomicWriteFile } from '../../utils/file-lock.js';
 import axios from 'axios';
 import logger from '../../utils/logger.js';
 import { v4 as uuidv4 } from 'uuid';
-import { promises as fs } from 'fs';
+import { promises as fs, readFileSync } from 'node:fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
@@ -45,7 +46,7 @@ import {
 import { configureAxiosProxy, configureTLSSidecar, isTLSSidecarEnabledForProvider, resolveProxyUrlForProvider } from '../../utils/proxy-utils.js';
 import { isRetryableNetworkError, MODEL_PROVIDER, formatExpiryLog, getNormalizedErrorResponseText, buildHttpErrorReason, normalizeProviderErrorMessage, createEmptyUpstreamResponseError } from '../../utils/common.js';
 import { getProviderPoolManager } from '../../services/service-manager.js';
-import { getKiroRefreshAheadMs, kiroRefreshError, waitForKiroRefresh } from '../kiro-credential-refresh.js';
+import { getKiroRefreshAheadMs, kiroCredentialFingerprint, kiroRefreshError, waitForKiroRefresh } from '../kiro-credential-refresh.js';
 import { buildKiroAdditionalModelRequestFields, resolveKiroRequestedEffort } from './kiro-effort.js';
 import {
     extractRegionFromKiroProfileArn,
@@ -67,6 +68,13 @@ const KIRO_THINKING = {
 };
 
 const KIRO_VERSION = '3.5.0';
+const FEATURE_CONFIG_CLIENT_VERSION = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version;
+// The Kiro Runtime experiment response indexes flags by a salted SHA-256 key.
+const SYSTEM_FIELD_FEATURE_KEY = crypto.createHash('sha256')
+    .update('kiro-feature-config-key-salt-3e9b1d7a').update('system_field_injection').digest('hex');
+const FEATURE_CONFIG_TTL_MS = 15 * 60 * 1000;
+const FEATURE_CONFIG_BACKOFF_MS = 60 * 1000;
+const FEATURE_CONFIG_TIMEOUT_MS = 5000;
 
 const KIRO_CONSTANTS = {
     REFRESH_URL: 'https://prod.{{region}}.auth.desktop.kiro.dev/refreshToken',
@@ -849,6 +857,104 @@ export class KiroApiService {
 
     _usesCreateResponse() {
         return this.config.KIRO_REQUEST_API === 'create-response' && !this._isApiKeyAuth();
+    }
+
+    _createResponseInstructionsScope(axiosConfig, requestData) {
+        return JSON.stringify([this.uuid, kiroCredentialFingerprint(this.accessToken), this.authMethod,
+            this.identityProvider, this.region, this.profileArn, requestData.profileArn, requestData.origin, axiosConfig.url]);
+    }
+
+    async _resolveCreateResponseInstructions(axiosConfig, requestData, options, signal) {
+        if (!options.kiroCreateResponse || !requestData.instructions || !this.accessToken || this._isApiKeyAuth()
+            || (this.profileArn || undefined) !== requestData.profileArn) return null;
+
+        signal?.throwIfAborted();
+        const scope = this._createResponseInstructionsScope(axiosConfig, requestData);
+        let state = this._kiroCreateResponseInstructions;
+        if (state?.scope !== scope) {
+            state = { scope, enabled: false, rejected: false, expiresAt: 0, pending: null };
+            this._kiroCreateResponseInstructions = state;
+        }
+        if (state.rejected || state.expiresAt > Date.now()) return state;
+        if (!state.pending) {
+            state.pending = this._fetchCreateResponseInstructionsFlag(axiosConfig, requestData)
+                .then(enabled => {
+                    state.enabled = enabled;
+                    state.expiresAt = Date.now() + FEATURE_CONFIG_TTL_MS;
+                }, () => {
+                    state.enabled = false;
+                    state.expiresAt = Date.now() + FEATURE_CONFIG_BACKOFF_MS;
+                    logger.debug('[Kiro] Feature configuration unavailable; using instructions in input');
+                })
+                .finally(() => { state.pending = null; });
+        }
+        await waitForKiroOperation(state.pending, signal);
+        return state;
+    }
+
+    async _fetchCreateResponseInstructionsFlag(axiosConfig, requestData) {
+        // The runtime schema uses query parameters for origin/version and a header for the profile.
+        const url = new URL('/featureConfiguration', axiosConfig.url);
+        url.searchParams.set('origin', requestData.origin);
+        url.searchParams.set('version', FEATURE_CONFIG_CLIENT_VERSION);
+        const headers = this._buildCommonAmzHeaders({ maxAttempts: 1, profileArn: requestData.profileArn });
+        const signal = AbortSignal.timeout(FEATURE_CONFIG_TIMEOUT_MS);
+        const request = {
+            method: 'get', url: url.href, responseType: 'json', signal, timeout: FEATURE_CONFIG_TIMEOUT_MS,
+            maxRedirects: 0, maxContentLength: 1024 * 1024,
+            headers: {
+                Authorization: headers.Authorization, tokentype: headers.tokentype,
+                'x-amzn-kiro-profile-arn': headers['x-amzn-kiro-profile-arn'],
+                Accept: 'application/json', 'user-agent': 'AIClient2API',
+                'Content-Type': null, 'x-amz-target': null, 'x-amz-user-agent': null,
+                'amz-sdk-invocation-id': null, 'amz-sdk-request': null
+            }
+        };
+        this._applySidecar(request);
+        const response = await waitForKiroOperation(this.axiosInstance.request(request), signal);
+        const configuration = response.data?.configuration;
+        if (!configuration || typeof configuration !== 'object' || Array.isArray(configuration)) {
+            throw new Error('Invalid Kiro feature configuration');
+        }
+        return Object.hasOwn(configuration, SYSTEM_FIELD_FEATURE_KEY) && configuration[SYSTEM_FIELD_FEATURE_KEY] === true;
+    }
+
+    async _requestGeneration(axiosConfig, requestData, options, instructions, trace, body) {
+        const dispatch = (wire, instructionsInInput = false) => {
+            if (instructionsInInput) trace?.requestShape(body, wire, true);
+            return this._requestWithBuilderEndpointRouting({ ...axiosConfig, data: wire }, wire, options);
+        };
+        if (!options.kiroCreateResponse || !requestData.instructions) return dispatch(requestData);
+
+        const withoutInstructions = () => guardKiroPayload(placeCreateResponseInstructionsInInput(requestData), this.config);
+        const isCurrent = () => instructions && instructions === this._kiroCreateResponseInstructions
+            && instructions.scope === this._createResponseInstructionsScope(axiosConfig, requestData);
+        if (!isCurrent() || !instructions.enabled || instructions.rejected) {
+            return dispatch(withoutInstructions(), true);
+        }
+
+        try {
+            return await dispatch(requestData);
+        } catch (error) {
+            if (error.response?.status !== 400 || error.isKiroSidecarError) throw error;
+            const { signal } = axiosConfig;
+            const data = error.response.data;
+            const raw = Buffer.isBuffer(data) ? data.toString('utf8') : typeof data?.read === 'function'
+                ? await getNormalizedErrorResponseText(error, { rawBody: true, signal }) : data;
+            if (raw !== data) error.response.data = raw;
+            if (!isCreateResponseInstructionsDisabled(raw)) throw error;
+
+            signal?.throwIfAborted();
+            if (isCurrent() && !options._kiroIsStaleCredentialAttempt?.()) {
+                instructions.rejected = true;
+            }
+            trace?.instructionsRejected();
+            const compatible = withoutInstructions();
+            await kiroAccountBudget.reserve(kiroBudgetKey(this), this.config, signal,
+                () => waitForKiroRequestSlot(this.config, signal));
+            signal?.throwIfAborted();
+            return dispatch(compatible, true);
+        }
     }
 
     _buildGenerationHttpRequest(model, requestData, retryCount, maxRetries, createResponse) {
@@ -2213,9 +2319,10 @@ async saveCredentialsToFile(filePath, newData) {
                 ...this._buildGenerationHttpRequest(model, requestData, retryCount, maxRetries, requestOptions.kiroCreateResponse),
                 responseType: 'arraybuffer'
             };
+            const instructions = await this._resolveCreateResponseInstructions(axiosConfig, requestData, requestOptions);
             await kiroAccountBudget.reserve(kiroBudgetKey(this), this.config, undefined,
                 () => waitForKiroRequestSlot(this.config));
-            const response = await this._requestWithBuilderEndpointRouting(axiosConfig, requestData, requestOptions);
+            const response = await this._requestGeneration(axiosConfig, requestData, requestOptions, instructions);
             response._kiroToolNameMaps = requestData._kiroToolNameMaps;
             return response;
         } catch (error) {
@@ -2821,6 +2928,7 @@ async saveCredentialsToFile(filePath, newData) {
                 timeout: 0,
                 signal: transport.signal
             };
+            const instructions = await this._resolveCreateResponseInstructions(axiosConfig, requestData, options, signal);
             const queuedAt = performance.now();
             await kiroAccountBudget.reserve(kiroBudgetKey(this), this.config, signal,
                 () => waitForKiroRequestSlot(this.config, signal));
@@ -2841,7 +2949,7 @@ async saveCredentialsToFile(filePath, newData) {
             options.allowKiroSidecar = true;
             const bindSession = getProviderPoolManager()?.captureKiroSessionBinding?.(
                 this.config.MODEL_PROVIDER || MODEL_PROVIDER.KIRO_API, this.uuid, options.kiroSession?.key);
-            const responseOperation = this._requestWithBuilderEndpointRouting(axiosConfig, requestData, options);
+            const responseOperation = this._requestGeneration(axiosConfig, requestData, options, instructions, trace, body);
             // Start background accounting only after dispatch, so it overlaps
             // upstream work without blocking response processing on this thread.
             try { options.onUpstreamDispatch?.(); } catch { /* surfaced by the accounting caller */ }

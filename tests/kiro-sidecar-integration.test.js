@@ -14,7 +14,7 @@ import { KiroApiService } from '../src/providers/claude/claude-kiro.js';
 import KiroSidecar, { getKiroSidecar, getKiroSidecarTargetOrigins } from '../src/utils/kiro-sidecar.js';
 import logger from '../src/utils/logger.js';
 import { createFixture, binary, freePort, waitFor, readBody, localRequest, listen } from './helpers/kiro-sidecar-fixture.js';
-import { service, collect, frame, text, request, model } from './helpers/kiro-safety-fixtures.js';
+import { service, collect, frame, text, request, model, systemFieldFeatureKey } from './helpers/kiro-safety-fixtures.js';
 
 let fixture, sidecar;
 const managers = new Set();
@@ -77,7 +77,12 @@ test('both real transports preserve split UTF-8, repeated deltas, tools and usag
 });
 
 test('direct and Rust sidecar transports send CreateResponse headers and read SSE', async () => {
-    fixture.handler = (_req, res) => {
+    fixture.handler = (req, res) => {
+        if (req.method === 'GET') {
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ configuration: { [systemFieldFeatureKey]: false } }));
+            return;
+        }
         res.setHeader('content-type', 'text/event-stream');
         res.write('data: {"type":"response.output_text.delta","delta":"你好"}\n\n');
         res.end('data: {"type":"response.completed","response":{"status":"completed"}}\n\n');
@@ -92,18 +97,68 @@ test('direct and Rust sidecar transports send CreateResponse headers and read SS
             expect(outbound.url).toBe('https://runtime.us-east-1.kiro.dev/v1/responses');
             return { ...outbound, url: `${fixture.url}/v1/responses` };
         };
-        const events = await collect(generate(value, context));
+        const events = await collect(value.streamApiReal('generate', model, { ...request(), system: 'system context' },
+            false, 0, { _transportContext: context }));
         expect(events).toContainEqual({ type: 'content', content: '你好' });
     }
-    expect(fixture.requests).toHaveLength(2);
-    for (const forwarded of fixture.requests) {
+    expect(fixture.requests).toHaveLength(4);
+    for (const { url, headers } of [fixture.requests[0], fixture.requests[2]]) {
+        const feature = new URL(url, fixture.url);
+        expect(feature.pathname).toBe('/featureConfiguration');
+        expect(feature.searchParams.get('origin')).toBe('AI_EDITOR');
+        expect(headers['x-amzn-kiro-profile-arn']).toBe('arn:aws:codewhisperer:us-east-1:123456789012:profile/mock');
+        expect(headers['x-amz-target']).toBeUndefined();
+    }
+    for (const forwarded of [fixture.requests[1], fixture.requests[3]]) {
         expect(forwarded.url).toBe('/v1/responses');
         expect(forwarded.headers).toMatchObject({
             'content-type': 'application/json', accept: 'text/event-stream',
             'x-amzn-kiro-origin': 'AI_EDITOR', 'x-amzn-kiro-profile': 'arn:aws:codewhisperer:us-east-1:123456789012:profile/mock'
         });
         expect(forwarded.headers['x-amz-target']).toBeUndefined();
-        expect(JSON.parse(forwarded.body.toString())).toMatchObject({ stream: true, input: [{ role: 'user', content: 'hello' }] });
+        const body = JSON.parse(forwarded.body.toString());
+        expect(body).not.toHaveProperty('instructions');
+        expect(body).toMatchObject({ stream: true, input: [{ role: 'user', content: 'system context\n\nhello' }] });
+    }
+});
+
+test('retries an HTTP 400 for disabled CreateResponse instructions through direct and Rust sidecar transports', async () => {
+    fixture.handler = (req, res) => {
+        if (req.method === 'GET') {
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ configuration: { [systemFieldFeatureKey]: true } }));
+            return;
+        }
+        const body = JSON.parse(fixture.requests.at(-1).body);
+        if (body.instructions) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { type: 'invalid_request', code: 'unsupported_parameter',
+                param: 'instructions', message: 'systemPrompt field is not enabled for this user.' } }));
+            return;
+        }
+        res.setHeader('content-type', 'text/event-stream');
+        res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
+        res.end('data: {"type":"response.completed","response":{"status":"completed"}}\n\n');
+    };
+    for (const context of [{ kind: 'default' }, sidecar.context]) {
+        const value = backend({ KIRO_REQUEST_API: 'create-response' });
+        value.buildCodewhispererRequest = KiroApiService.prototype.buildCodewhispererRequest;
+        const build = value._buildGenerationHttpRequest.bind(value);
+        value._buildGenerationHttpRequest = (...args) => ({ ...build(...args), url: `${fixture.url}/v1/responses` });
+        const events = await collect(value.streamApiReal('generate', model, { ...request(), system: 'system context' },
+            false, 0, { _transportContext: context }));
+        expect(events).toContainEqual({ type: 'content', content: 'ok' });
+    }
+    expect(fixture.requests.map(({ url }) => new URL(url, fixture.url).pathname)).toEqual([
+        '/featureConfiguration', '/v1/responses', '/v1/responses',
+        '/featureConfiguration', '/v1/responses', '/v1/responses'
+    ]);
+    for (const index of [1, 4]) {
+        const initial = JSON.parse(fixture.requests[index].body);
+        const retry = JSON.parse(fixture.requests[index + 1].body);
+        expect(initial.instructions).toBe('system context');
+        expect(retry).not.toHaveProperty('instructions');
+        expect(retry.input).toEqual([{ role: 'user', content: 'system context\n\nhello' }]);
     }
 });
 
