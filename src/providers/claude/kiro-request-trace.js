@@ -20,6 +20,7 @@ function traceEnum(value, allowed) {
 function summarizeRequestShape(input, wire) {
     const system = input.system;
     const modelFields = wire.additionalModelRequestFields;
+    const responses = Array.isArray(wire.input);
     const shape = {
         systemBlocks: Array.isArray(system) ? system.length : typeof system === 'string' && system.length > 0 ? 1 : 0,
         signedThinkingBlocks: 0, redactedThinkingBlocks: 0, inputToolResults: 0,
@@ -30,8 +31,9 @@ function summarizeRequestShape(input, wire) {
             inputReasoningEffort: traceEnum(input.reasoning_effort, EFFORT_LEVELS),
             inputOutputEffort: traceEnum(input.output_config?.effort, EFFORT_LEVELS),
             inputThinkingEffort: traceEnum(input.thinking?.effort, EFFORT_LEVELS),
-            wireThinkingType: traceEnum(modelFields?.thinking?.type, THINKING_TYPES),
-            wireEffort: traceEnum(modelFields?.output_config?.effort ?? modelFields?.reasoning?.effort, EFFORT_LEVELS)
+            wireThinkingType: traceEnum(responses ? wire.reasoning?.type : modelFields?.thinking?.type, THINKING_TYPES),
+            wireEffort: traceEnum(responses ? wire.reasoning?.effort
+                : modelFields?.output_config?.effort ?? modelFields?.reasoning?.effort, EFFORT_LEVELS)
         }
     };
     for (const message of Array.isArray(input.messages) ? input.messages : []) {
@@ -44,6 +46,14 @@ function summarizeRequestShape(input, wire) {
                 shape.inputToolResults++;
             }
         }
+    }
+    if (responses) {
+        shape.wireInstructions = typeof wire.instructions === 'string' && wire.instructions.length > 0;
+        shape.wireInputItems = wire.input.length;
+        shape.wireToolResults = wire.input.filter(item => item.type === 'function_call_output').length;
+        shape.wireReasoningMessages = wire.input.filter(item => item.type === 'reasoning').length;
+        delete shape.wireHistoryToolResults;
+        delete shape.wireCurrentToolResults;
     }
     for (const entry of wire.conversationState?.history || []) {
         if (entry.assistantResponseMessage?.reasoningContent) shape.wireReasoningMessages++;
@@ -71,7 +81,10 @@ export function createKiroRequestTrace(service, model, options, placeholderToolN
     let placeholderOpen = false;
     let finished = false;
     return {
-        requestShape(input, wire) { record.requestShape = summarizeRequestShape(input, wire); },
+        requestShape(input, wire) {
+            record.operation = Array.isArray(wire.input) ? 'CreateResponse' : 'GenerateAssistantResponse';
+            record.requestShape = summarizeRequestShape(input, wire);
+        },
         headers() { record.headersMs ??= sinceOrigin(); },
         accept(event) {
             if (['content', 'reasoning', 'toolUse'].includes(event.type)) record.firstEventMs ??= Math.round(performance.now() - started);

@@ -22,6 +22,7 @@ function parseBooleanConfig(value) {
 function parseKiroSettings(config) {
     const settings = {};
     for (const [field, choices] of [
+        ['KIRO_REQUEST_API', ['create-response', 'generate-assistant-response']],
         ['KIRO_PROMPT_CACHE_MODE', ['off', 'observe', 'estimate']],
         ['KIRO_PROMPT_CACHE_POLICY', ['auto', 'explicit', 'history']]
     ]) {
@@ -163,6 +164,7 @@ export async function handleGetConfig(req, res, currentConfig) {
         CRON_REFRESH_TOKEN: currentConfig.CRON_REFRESH_TOKEN,
         KIRO_DYNAMIC_MODELS: currentConfig.KIRO_DYNAMIC_MODELS === true,
         KIRO_REQUEST_TRACE: currentConfig.KIRO_REQUEST_TRACE === true,
+        KIRO_REQUEST_API: currentConfig.KIRO_REQUEST_API ?? 'create-response',
         KIRO_MODEL_CACHE_TTL_MS: currentConfig.KIRO_MODEL_CACHE_TTL_MS ?? 300000,
         KIRO_REFRESH_AHEAD_MINUTES: currentConfig.KIRO_REFRESH_AHEAD_MINUTES ?? 10,
         KIRO_REFRESH_JITTER_MS: currentConfig.KIRO_REFRESH_JITTER_MS ?? 30000,
@@ -482,6 +484,7 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                 CRON_REFRESH_TOKEN: currentConfig.CRON_REFRESH_TOKEN,
                 KIRO_DYNAMIC_MODELS: currentConfig.KIRO_DYNAMIC_MODELS,
                 KIRO_REQUEST_TRACE: currentConfig.KIRO_REQUEST_TRACE,
+                KIRO_REQUEST_API: currentConfig.KIRO_REQUEST_API,
                 KIRO_MODEL_CACHE_TTL_MS: currentConfig.KIRO_MODEL_CACHE_TTL_MS,
                 KIRO_REFRESH_AHEAD_MINUTES: currentConfig.KIRO_REFRESH_AHEAD_MINUTES,
                 KIRO_REFRESH_JITTER_MS: currentConfig.KIRO_REFRESH_JITTER_MS,

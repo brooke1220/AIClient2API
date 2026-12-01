@@ -205,6 +205,12 @@ describe('management configuration persistence', () => {
         expect(await readSaved()).toMatchObject(changed);
     });
 
+    test('preserves the Kiro protocol override when changing other settings', async () => {
+        expect((await save({ KIRO_REQUEST_API: 'generate-assistant-response' })).statusCode).toBe(200);
+        expect((await save({ KIRO_REQUEST_TRACE: true })).statusCode).toBe(200);
+        expect(await readSaved()).toHaveProperty('KIRO_REQUEST_API', 'generate-assistant-response');
+    });
+
     test.each([
         ['KIRO_PROMPT_CACHE_DEFAULT_TTL_MS', 1], ['KIRO_PROMPT_CACHE_DEFAULT_TTL_MS', 3600000],
         ['KIRO_PROMPT_CACHE_MAX_ENTRIES', 1], ['KIRO_PROMPT_CACHE_MAX_ENTRIES', 1048576]
@@ -216,6 +222,7 @@ describe('management configuration persistence', () => {
     test.each([
         ['KIRO_DYNAMIC_MODELS', 'invalid'], ['KIRO_DYNAMIC_MODELS', null],
         ['KIRO_REQUEST_TRACE', 'on'], ['KIRO_REQUEST_TRACE', null], ['KIRO_REQUEST_TRACE', 1],
+        ['KIRO_REQUEST_API', 'unknown'],
         ['KIRO_MODEL_CACHE_TTL_MS', -1], ['KIRO_MODEL_CACHE_TTL_MS', null],
         ['KIRO_MODEL_CACHE_TTL_MS', ''], ['KIRO_MODEL_CACHE_TTL_MS', 1.5],
         ['KIRO_REFRESH_AHEAD_MINUTES', 0], ['KIRO_REFRESH_AHEAD_MINUTES', -1],

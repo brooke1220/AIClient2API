@@ -141,6 +141,7 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         KIRO_IMAGE_MAX_EDGE: 1568,
         KIRO_IMAGE_MAX_BASE64_BYTES: 400000,
         KIRO_REQUEST_TRACE: false,
+        KIRO_REQUEST_API: 'create-response', // create-response | generate-assistant-response
         KIRO_PROMPT_CACHE_MODE: 'off', // off | observe | estimate; native usage always wins
         KIRO_PROMPT_CACHE_POLICY: 'auto', // auto | explicit | history
         KIRO_PROMPT_CACHE_DEFAULT_TTL_MS: 300000,

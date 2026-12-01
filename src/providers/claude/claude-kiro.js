@@ -1,3 +1,4 @@
+import { buildCreateResponseReasoningItems, buildKiroCreateResponseBody, KiroCreateResponseStream } from './kiro-create-response.js';
 import { KiroModelCache, kiroModelCapabilityScope } from './kiro-model-cache.js';
 import { readKiroTokenUsage, readKiroMetering, readKiroRefusalDetails, isKiroReasoningExtraction } from './kiro-response-metadata.js';
 import { applyKiroErrorPolicy, kiroErrorReason, kiroThrottleLogDetail } from './kiro-error-policy.js';
@@ -846,6 +847,47 @@ export class KiroApiService {
         this.amazonQUrl = this.baseUrl;
     }
 
+    _usesCreateResponse() {
+        return this.config.KIRO_REQUEST_API === 'create-response' && !this._isApiKeyAuth();
+    }
+
+    _buildGenerationHttpRequest(model, requestData, retryCount, maxRetries, createResponse) {
+        const headers = this._buildCommonAmzHeaders({
+            target: KIRO_CONSTANTS.TARGET_GENERATE_ASSISTANT_RESPONSE,
+            accept: KIRO_CONSTANTS.ACCEPT_EVENT_STREAM,
+            attempt: retryCount + 1,
+            maxAttempts: maxRetries,
+            agentMode: 'agent',
+            profileArn: requestData.profileArn
+        });
+        if (createResponse) {
+            const region = this.region || 'us-east-1';
+            if (!/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(region)) {
+                throw new Error('Invalid region for Kiro CreateResponse');
+            }
+            const url = `https://runtime.${region}.kiro.dev/v1/responses`;
+            return {
+                method: 'post', url, data: requestData, maxRedirects: 0,
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'text/event-stream',
+                    Authorization: headers.Authorization,
+                    tokentype: headers.tokentype,
+                    'x-amzn-kiro-origin': requestData.origin,
+                    'x-amzn-codewhisperer-optout': headers['x-amzn-codewhisperer-optout'],
+                    ...(requestData.profileArn && { 'x-amzn-kiro-profile': requestData.profileArn }),
+                    'x-amz-target': null,
+                    'x-amz-user-agent': null,
+                    'amz-sdk-invocation-id': null,
+                    'amz-sdk-request': null,
+                    'user-agent': 'AIClient2API'
+                }
+            };
+        }
+        const url = model.startsWith('amazonq') ? (this.amazonQUrl || this.baseUrl) : this.baseUrl;
+        return { method: 'post', url, data: requestData, headers };
+    }
+
     /**
      * Apply business routing (Builder ID / API Key runtime) to produce
      * the final URL, headers, and body — without sending the request.
@@ -882,7 +924,9 @@ export class KiroApiService {
     }
 
     async _requestWithBuilderEndpointRouting(axiosConfig, requestData, options = {}) {
-        const routedConfig = this._buildRoutedRequest(axiosConfig, requestData);
+        const routedConfig = options.kiroCreateResponse
+            ? { ...axiosConfig, headers: { ...axiosConfig.headers } }
+            : this._buildRoutedRequest(axiosConfig, requestData);
         // A shared refresh may finish while this attempt waits for its start slot.
         if (routedConfig.headers.Authorization && this.accessToken) routedConfig.headers.Authorization = `Bearer ${this.accessToken}`;
         options._kiroIsStaleCredentialAttempt = getProviderPoolManager()?.captureKiroCredentialAttempt?.(
@@ -894,7 +938,7 @@ export class KiroApiService {
         // after transport setup, immediately before accounting and dispatch.
         const businessRequest = { url: routedConfig.url, data: routedConfig.data };
         const prepareCache = () => {
-            if (options.kiroCacheAccounting) options.kiroCacheAccounting.attempt = prepareKiroCacheAttempt(
+            if (options.kiroCacheAccounting && !options.kiroCreateResponse) options.kiroCacheAccounting.attempt = prepareKiroCacheAttempt(
                 this, businessRequest, requestData._kiroCacheSourceInfo, options.kiroSession?.key);
         };
 
@@ -1496,7 +1540,8 @@ async saveCredentialsToFile(filePath, newData) {
     async buildCodewhispererRequest(messages, model, tools = null, inSystemPrompt = null, thinking = null, outputConfig = null, reasoningEffort = null, generationParams = {}, requestOptions = {}) {
         const session = requestOptions.kiroSession || createKiroSessionContext({ ...generationParams, messages, system: inSystemPrompt });
         const conversationId = session?.conversationId || uuidv4();
-        const cacheSources = kiroCacheMode(this.config) === 'off' ? null : [];
+        const createResponse = requestOptions.kiroCreateResponse === true;
+        const cacheSources = (createResponse || kiroCacheMode(this.config) === 'off') ? null : [];
         const rememberCacheSource = (wire, content, withSystem = false) => cacheSources?.push({
             wire, content, system: withSystem ? inSystemPrompt : undefined,
             systemPrefixLength: withSystem && systemPrompt ? systemPrompt.length
@@ -1510,10 +1555,9 @@ async saveCredentialsToFile(filePath, newData) {
 
         const processedMessages = messages.map(message => ({
             ...message,
-            // Kiro history content is plain text. Only carry supported assistant blocks
-            // forward, so structured thinking never becomes visible prompt text.
+            // The legacy protocol has no validated cross-turn reasoning contract.
             content: Array.isArray(message.content)
-                ? message.content.filter(part => message.role !== 'assistant'
+                ? message.content.filter(part => createResponse || message.role !== 'assistant'
                     || (part?.type !== 'thinking' && part?.type !== 'redacted_thinking'))
                 : message.content
         }));
@@ -1526,7 +1570,7 @@ async saveCredentialsToFile(filePath, newData) {
             || resolveKiroRequestedEffort(thinking, outputConfig, reasoningEffort);
         const promptThinking = requestedEffort && thinking && typeof thinking === 'object'
             ? { ...thinking, effort: requestedEffort } : thinking;
-        const thinkingPrefix = shouldUseKiroThinkingPrompt(codewhispererModel, additionalModelRequestFields, this.config)
+        const thinkingPrefix = !createResponse && shouldUseKiroThinkingPrompt(codewhispererModel, additionalModelRequestFields, this.config)
             ? this._generateThinkingPrefix(promptThinking) : null;
         if (thinkingPrefix) {
             if (!systemPrompt) {
@@ -1654,6 +1698,8 @@ async saveCredentialsToFile(filePath, newData) {
         systemPrompt = appendKiroPromptAdditions(systemPrompt, toolDocumentation);
         if (toolDocumentation.length) logger.info(`[Kiro] Preserved ${toolDocumentation.length} oversized tool description(s) in referenced documentation`);
 
+        const instructions = createResponse ? systemPrompt : '';
+        if (createResponse) systemPrompt = '';
         const history = [];
         let startIndex = 0;
 
@@ -1681,7 +1727,7 @@ async saveCredentialsToFile(filePath, newData) {
                     userInputMessage: {
                         content: systemPrompt
                             ? (firstUserText ? `${systemPrompt}\n\n${firstUserText}` : systemPrompt)
-                            : (firstUserText || (firstUserPayload.images.length ? 'Image provided.' : 'Continue')),
+                            : (firstUserText || (createResponse ? '' : (firstUserPayload.images.length ? 'Image provided.' : 'Continue'))),
                         modelId: codewhispererModel,
                         origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR,
                     }
@@ -1692,9 +1738,8 @@ async saveCredentialsToFile(filePath, newData) {
                 history.push(firstHistoryMsg);
                 rememberCacheSource(firstHistoryMsg.userInputMessage, processedMessages[0].content, true);
                 startIndex = 1; // Start processing from the second message
-            } else {
-                // If the first message is not a user message, or if there's no initial user message,
-                // add system prompt as a standalone user message.
+            } else if (!createResponse) {
+                // The legacy protocol needs a user message before an assistant-first history.
                 const systemEntry = {
                     userInputMessage: {
                         content: systemPrompt || '(empty placeholder)',
@@ -1763,6 +1808,9 @@ async saveCredentialsToFile(filePath, newData) {
                     assistantResponseMessage.content = this.getContentText(message);
                 }
 
+                const reasoningItems = createResponse ? buildCreateResponseReasoningItems(message.content) : [];
+                if (reasoningItems.length) assistantResponseMessage.reasoningItems = reasoningItems;
+
                 // 只添加非空字段
                 if (toolUses.length > 0) {
                     assistantResponseMessage.toolUses = toolUses;
@@ -1770,7 +1818,7 @@ async saveCredentialsToFile(filePath, newData) {
 
                 // 兜底处理空 content（正常情况下空轮次已在合并前被过滤掉）：
                 // 只有工具调用时保留（content 允许为空），完全空的助手轮次则跳过，不用 "Continue" 污染。
-                if ((!assistantResponseMessage.content || assistantResponseMessage.content.trim() === '') && toolUses.length === 0) {
+                if ((!assistantResponseMessage.content || assistantResponseMessage.content.trim() === '') && toolUses.length === 0 && !reasoningItems.length) {
                     continue;
                 }
 
@@ -1813,6 +1861,8 @@ async saveCredentialsToFile(filePath, newData) {
             if (assistantResponseMessage.toolUses.length === 0) {
                 delete assistantResponseMessage.toolUses;
             }
+            const reasoningItems = createResponse ? buildCreateResponseReasoningItems(currentMessage.content) : [];
+            if (reasoningItems.length) assistantResponseMessage.reasoningItems = reasoningItems;
             history.push({ assistantResponseMessage });
             rememberCacheSource(assistantResponseMessage, currentMessage.content);
             
@@ -1823,7 +1873,7 @@ async saveCredentialsToFile(filePath, newData) {
             // Kiro API 要求 history 必须以 assistantResponseMessage 结尾
             if (history.length > 0) {
                 const lastHistoryItem = history[history.length - 1];
-                if (!lastHistoryItem.assistantResponseMessage) {
+                if (!createResponse && !lastHistoryItem.assistantResponseMessage) {
                     // 最后一个不是 assistantResponseMessage，需要补全一个空的
                     logger.info('[Kiro] History does not end with assistantResponseMessage, adding empty one');
                     history.push({
@@ -1840,7 +1890,7 @@ async saveCredentialsToFile(filePath, newData) {
             currentImages = payload.images;
 
             // Kiro API 要求 content 非空，即使本轮只有工具结果或图片。
-            if (!currentContent.trim()) {
+            if (!currentContent.trim() && (!createResponse || (!currentToolResults.length && !currentImages.length))) {
                 currentContent = currentToolResults.length > 0 ? 'Tool results provided.'
                     : currentImages.length > 0 ? 'Image provided.' : 'Continue';
             }
@@ -1911,20 +1961,24 @@ async saveCredentialsToFile(filePath, newData) {
             request.additionalModelRequestFields = additionalModelRequestFields;
         }
 
-        const requestProfileArn = resolveKiroRequestProfileArn(this.authMethod, this.profileArn);
+        const requestProfileArn = createResponse ? this.profileArn : resolveKiroRequestProfileArn(this.authMethod, this.profileArn);
         if (requestProfileArn != null) {
             request.profileArn = requestProfileArn;
         }
 
         const inference = buildKiroInferenceConfig(generationParams, this.config.KIRO_ENABLE_INFERENCE_CONFIG !== false);
-        if (inference) request.inferenceConfig = inference;
+        if (inference && !createResponse) request.inferenceConfig = inference;
+        if (instructions) request.instructions = instructions;
         await normalizeKiroImages(request, this.config, requestOptions.signal);
         const cacheSourceInfo = cacheSources ? captureKiroCacheSources(cacheSources, {
             messages, tools, system: inSystemPrompt, cache_control: generationParams.cache_control
         }) : null;
         if (cacheSourceInfo) cacheSourceInfo.sessionKey = session?.key;
-        const guarded = guardKiroPayload(request, this.config);
-        const imageStats = getKiroImagePayloadStats(guarded);
+        const normalized = guardKiroPayload(request, this.config);
+        const guarded = createResponse
+            ? guardKiroPayload(buildKiroCreateResponseBody(normalized, KIRO_PLACEHOLDER_TOOL_NAME), this.config)
+            : normalized;
+        const imageStats = getKiroImagePayloadStats(normalized);
         if (imageStats.imageCount > 0) {
             logger.info(`[Kiro] Converted request images: ${imageStats.imageCount}; base64 payload: ${imageStats.imageBase64Bytes} bytes`);
         }
@@ -1944,7 +1998,7 @@ async saveCredentialsToFile(filePath, newData) {
                     await pluginManager.executeHook('onInternalRequestConverted', {
                         requestId: this.config._monitorRequestId,
                         internalRequest: guarded,
-                        converterName: 'buildCodewhispererRequest'
+                        converterName: createResponse ? 'buildKiroCreateResponseBody' : 'buildCodewhispererRequest'
                     });
                 }
             } catch (e) {
@@ -2151,28 +2205,12 @@ async saveCredentialsToFile(filePath, newData) {
             throw new Error('No messages found in request body');
         }
 
-        const requestData = await this.buildCodewhispererRequest(messages, model, body.tools, body.system, body.thinking, body.output_config, body.reasoning_effort, body);
-
-        const requestOptions = {};
+        const requestOptions = { kiroCreateResponse: this._usesCreateResponse() };
+        const requestData = await this.buildCodewhispererRequest(messages, model, body.tools, body.system, body.thinking,
+            body.output_config, body.reasoning_effort, body, requestOptions);
         try {
-            const token = this.accessToken; // Use the already initialized token
-            const headers = this._buildCommonAmzHeaders({
-                target: KIRO_CONSTANTS.TARGET_GENERATE_ASSISTANT_RESPONSE,
-                token,
-                accept: KIRO_CONSTANTS.ACCEPT_EVENT_STREAM,
-                attempt: retryCount + 1,
-                maxAttempts: maxRetries,
-                agentMode: 'agent',
-                profileArn: requestData.profileArn
-            });
-
-            // 当 model 以 kiro-amazonq 开头时，使用 amazonQUrl，否则使用 baseUrl
-            const requestUrl = model.startsWith('amazonq') ? (this.amazonQUrl || this.baseUrl) : this.baseUrl;
             const axiosConfig = {
-                method: 'post',
-                url: requestUrl,
-                data: requestData,
-                headers,
+                ...this._buildGenerationHttpRequest(model, requestData, retryCount, maxRetries, requestOptions.kiroCreateResponse),
                 responseType: 'arraybuffer'
             };
             await kiroAccountBudget.reserve(kiroBudgetKey(this), this.config, undefined,
@@ -2730,24 +2768,13 @@ async saveCredentialsToFile(filePath, newData) {
             throw new Error('No messages found in request body');
         }
 
+        options.kiroCreateResponse ??= this._usesCreateResponse();
         const buildStartedAt = performance.now();
-        const requestData = await this.buildCodewhispererRequest(messages, model, body.tools, body.system, body.thinking, body.output_config, body.reasoning_effort, body, options);
+        const requestData = await this.buildCodewhispererRequest(messages, model, body.tools, body.system, body.thinking,
+            body.output_config, body.reasoning_effort, body, options);
         const buildMs = performance.now() - buildStartedAt;
         signal?.throwIfAborted();
         const toolNameMaps = requestData._kiroToolNameMaps;
-
-        const token = this.accessToken;
-        const headers = this._buildCommonAmzHeaders({
-            target: KIRO_CONSTANTS.TARGET_GENERATE_ASSISTANT_RESPONSE,
-            token,
-            accept: KIRO_CONSTANTS.ACCEPT_EVENT_STREAM,
-            attempt: retryCount + 1,
-            maxAttempts: maxRetries,
-            agentMode: 'agent',
-            profileArn: requestData.profileArn
-        });
-
-        const requestUrl = model.startsWith('amazonq') ? (this.amazonQUrl || this.baseUrl) : this.baseUrl;
 
         let stream = null;
         const onAbort = () => {
@@ -2787,10 +2814,7 @@ async saveCredentialsToFile(filePath, newData) {
 
         try {
             const axiosConfig = {
-                method: 'post',
-                url: requestUrl,
-                data: requestData,
-                headers,
+                ...this._buildGenerationHttpRequest(model, requestData, retryCount, maxRetries, options.kiroCreateResponse),
                 responseType: 'stream',
                 // Application deadlines own this attempt, including pauses for
                 // downstream backpressure. Do not inherit Axios's socket timer.
@@ -2835,13 +2859,20 @@ async saveCredentialsToFile(filePath, newData) {
             const hookMs = performance.now() - headersAt;
             logger.info(`[Kiro Stream] Upstream headers: ${Math.round(headersAt - upstreamStartedAt)}ms; queue: ${Math.round(upstreamStartedAt - queuedAt)}ms; build: ${Math.round(buildMs)}ms; header hook: ${Math.round(hookMs)}ms; elapsed: ${Math.round(performance.now() - requestStartedAt)}ms`);
             let firstEventLogged = false;
-            const frameBuffer = new KiroFrameBuffer(this.config?.KIRO_MAX_FRAME_BYTES);
+            const maxFrameBytes = this.config.KIRO_MAX_FRAME_BYTES;
+            const responseStream = options.kiroCreateResponse ? new KiroCreateResponseStream(maxFrameBytes) : null;
+            const frameBuffer = responseStream ? null : new KiroFrameBuffer(maxFrameBytes);
+            const parseFrames = chunk => this.parseAwsEventStreamFrames(frameBuffer.push(chunk));
+            async function* readEventBatches() {
+                for await (const chunk of stream) {
+                    if (meaningfulEventSeen) armIdle();
+                    yield responseStream ? responseStream.push(chunk) : parseFrames(chunk);
+                }
+                if (responseStream) yield responseStream.finish();
+                else frameBuffer.finish();
+            }
 
-
-            for await (const chunk of stream) {
-                if (meaningfulEventSeen) armIdle();
-                const events = this.parseAwsEventStreamFrames(frameBuffer.push(chunk));
-                
+            for await (const events of readEventBatches()) {
                 // Preserve every valid delta; matching text is not proof of a replay.
                 for (const event of events) {
                     trace?.accept(event);
@@ -2919,7 +2950,6 @@ async saveCredentialsToFile(filePath, newData) {
                     }
                 }
             }
-            frameBuffer.finish();
             upstreamComplete = true;
         } catch (error) {
             clearTimers();

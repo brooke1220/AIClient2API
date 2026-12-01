@@ -28,6 +28,7 @@ describe('Kiro management form', () => {
         elements = new Map([
             ['modelProvider', { querySelectorAll: () => [provider], appendChild: jest.fn() }],
             ['kiroDynamicModels', { checked: false }],
+            ['kiroRequestApi', { value: 'create-response' }],
             ['kiroRequestTrace', { checked: false }],
             ['kiroModelCacheTtlMs', { value: '300000', focus: jest.fn() }],
             ['kiroRefreshAheadMinutes', { value: '10', focus: jest.fn() }],
@@ -103,7 +104,7 @@ describe('Kiro management form', () => {
         await saveConfiguration();
         expect(apiClient.post).toHaveBeenCalledWith('/config', expect.objectContaining({
             KIRO_DYNAMIC_MODELS: false, KIRO_MODEL_CACHE_TTL_MS: 300000,
-            KIRO_REQUEST_TRACE: false,
+            KIRO_REQUEST_API: 'create-response', KIRO_REQUEST_TRACE: false,
             KIRO_REFRESH_AHEAD_MINUTES: 10, KIRO_REFRESH_JITTER_MS: 30000,
             KIRO_REFRESH_WAIT_TIMEOUT_MS: 15000,
             KIRO_PROMPT_CACHE_MODE: 'off', KIRO_PROMPT_CACHE_POLICY: 'auto',
@@ -122,6 +123,21 @@ describe('Kiro management form', () => {
         input.checked = enabled;
         await saveConfiguration();
         expect(apiClient.post).toHaveBeenNthCalledWith(1, '/config', expect.objectContaining({ KIRO_REQUEST_TRACE: enabled }));
+        expect(apiClient.post).toHaveBeenNthCalledWith(2, '/reload-config');
+    });
+
+    test.each([
+        ['create-response', 'generate-assistant-response'],
+        ['generate-assistant-response', 'create-response']
+    ])('loads Kiro protocol %s and saves the switch to %s', async (current, next) => {
+        apiClient.get.mockResolvedValue({ KIRO_REQUEST_API: current });
+        await loadConfiguration();
+        const input = elements.get('kiroRequestApi');
+        expect(input.value).toBe(current);
+
+        input.value = next;
+        await saveConfiguration();
+        expect(apiClient.post).toHaveBeenNthCalledWith(1, '/config', expect.objectContaining({ KIRO_REQUEST_API: next }));
         expect(apiClient.post).toHaveBeenNthCalledWith(2, '/reload-config');
     });
 

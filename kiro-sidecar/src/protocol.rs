@@ -48,6 +48,8 @@ const FORWARDED_HEADERS: &[&str] = &[
     "x-amzn-codewhisperer-optout",
     "x-amzn-kiro-agent-mode",
     "x-amzn-kiro-profile-arn",
+    "x-amzn-kiro-origin",
+    "x-amzn-kiro-profile",
 ];
 
 // ── SidecarError ───────────────────────────────────────────────────────

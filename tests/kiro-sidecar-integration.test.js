@@ -76,6 +76,37 @@ test('both real transports preserve split UTF-8, repeated deltas, tools and usag
     expect(fixture.requests.map(entry => entry.version)).toEqual(['1.1', '2.0']);
 });
 
+test('direct and Rust sidecar transports send CreateResponse headers and read SSE', async () => {
+    fixture.handler = (_req, res) => {
+        res.setHeader('content-type', 'text/event-stream');
+        res.write('data: {"type":"response.output_text.delta","delta":"你好"}\n\n');
+        res.end('data: {"type":"response.completed","response":{"status":"completed"}}\n\n');
+    };
+    for (const context of [{ kind: 'default' }, sidecar.context]) {
+        const value = backend({ KIRO_REQUEST_API: 'create-response' });
+        value.buildCodewhispererRequest = KiroApiService.prototype.buildCodewhispererRequest;
+        value.profileArn = 'arn:aws:codewhisperer:us-east-1:123456789012:profile/mock';
+        const build = value._buildGenerationHttpRequest.bind(value);
+        value._buildGenerationHttpRequest = (...args) => {
+            const outbound = build(...args);
+            expect(outbound.url).toBe('https://runtime.us-east-1.kiro.dev/v1/responses');
+            return { ...outbound, url: `${fixture.url}/v1/responses` };
+        };
+        const events = await collect(generate(value, context));
+        expect(events).toContainEqual({ type: 'content', content: '你好' });
+    }
+    expect(fixture.requests).toHaveLength(2);
+    for (const forwarded of fixture.requests) {
+        expect(forwarded.url).toBe('/v1/responses');
+        expect(forwarded.headers).toMatchObject({
+            'content-type': 'application/json', accept: 'text/event-stream',
+            'x-amzn-kiro-origin': 'AI_EDITOR', 'x-amzn-kiro-profile': 'arn:aws:codewhisperer:us-east-1:123456789012:profile/mock'
+        });
+        expect(forwarded.headers['x-amz-target']).toBeUndefined();
+        expect(JSON.parse(forwarded.body.toString())).toMatchObject({ stream: true, input: [{ role: 'user', content: 'hello' }] });
+    }
+});
+
 test('preserves top-level and case-insensitive Axios defaults after API-key routing', async () => {
     const value = backend({ KIRO_API_KEY_BASE_URL: `${fixture.url}/runtime` });
     value.accessToken = 'ksk_test';

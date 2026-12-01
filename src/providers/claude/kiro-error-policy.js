@@ -113,12 +113,18 @@ export function applyKiroStreamExceptionPolicy(error, exceptionType, reason = ''
     return error;
 }
 
-/** Upstream `reason` (or Smithy `__type`) of an error body, safe to log. */
+function readKiroReason(data) {
+    const reason = data?.reason || data?.__type;
+    if (typeof reason === 'string') return reason;
+    const code = data?.error?.code;
+    return typeof code === 'string' ? code.replace(/^kiro:/i, '').toUpperCase() : '';
+}
+
+/** Upstream error reason in either wire format, safe to log. */
 export function kiroErrorReason(body) {
     let data = body;
     try { if (typeof body === 'string') data = JSON.parse(body); } catch { return ''; }
-    const reason = data?.reason || data?.__type;
-    return typeof reason === 'string' ? reason.replace(/[^\w.#:-]/g, '').slice(0, 80) : '';
+    return readKiroReason(data).replace(/[^\w.#:-]/g, '').slice(0, 80);
 }
 
 /** Only classify explicit provider errors; unrelated 5xx retain existing failover. */
@@ -126,9 +132,9 @@ export function applyKiroErrorPolicy(error, body) {
     const status = Number(error.response?.status ?? error.status);
     let data;
     try { data = typeof body === 'string' ? JSON.parse(body) : body; } catch { /* HTML gateway response */ }
-    const reason = data?.reason || data?.__type || '';
-    const message = typeof data?.message === 'string' ? data.message : typeof data?.Message === 'string' ? data.Message
-        : typeof body === 'string' ? body : '';
+    const reason = readKiroReason(data);
+    const detail = data?.message ?? data?.Message ?? data?.error?.message;
+    const message = typeof detail === 'string' ? detail : typeof body === 'string' ? body : '';
     if (status === 429) applyKiroRetryAfter(error, data);
     let result;
     if (status >= 500 && reason === 'MODEL_TEMPORARILY_UNAVAILABLE') {

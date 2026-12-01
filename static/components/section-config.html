@@ -542,6 +542,14 @@
                     </div>
                 </div>
                 <div class="form-group">
+                    <label for="kiroRequestApi" data-i18n="config.log.kiroRequestApi">Kiro 请求协议</label>
+                    <select id="kiroRequestApi" class="form-control" aria-describedby="kiroRequestApiNote">
+                        <option value="create-response" data-i18n="config.log.kiroRequestApi.createResponse">CreateResponse（默认）</option>
+                        <option value="generate-assistant-response" data-i18n="config.log.kiroRequestApi.generateAssistantResponse">GenerateAssistantResponse（旧协议）</option>
+                    </select>
+                    <small id="kiroRequestApiNote" class="form-text" data-i18n="config.log.kiroRequestApiNote">此设置适用于 Kiro OAuth。Kiro API Key 使用旧协议。</small>
+                </div>
+                <div class="form-group">
                     <label for="kiroRequestTrace" data-i18n="config.log.kiroRequestTrace">Kiro 请求追踪</label>
                     <label class="toggle-switch">
                         <input type="checkbox" id="kiroRequestTrace" role="switch" aria-describedby="kiroRequestTraceNote">
