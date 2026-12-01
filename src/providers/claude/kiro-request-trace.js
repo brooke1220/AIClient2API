@@ -1,10 +1,37 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import logger from '../../utils/logger.js';
-import { readKiroTokenUsage, readKiroMetering } from './kiro-response-metadata.js';
+import { readKiroTokenUsage, readKiroMetering, readKiroRefusalDetails } from './kiro-response-metadata.js';
+import { getKiroMetadataStopReason } from './kiro-event-stream.js';
 import { hasKiroToolArguments } from './kiro-tool-assembler.js';
 
 const MAX_TRACED_TOOL_CALLS = 64;
+
+function summarizeRequestShape(input, wire) {
+    const system = input.system;
+    const shape = {
+        systemBlocks: Array.isArray(system) ? system.length : typeof system === 'string' && system.length > 0 ? 1 : 0,
+        signedThinkingBlocks: 0, redactedThinkingBlocks: 0, inputToolResults: 0,
+        wireReasoningMessages: 0, wireHistoryToolResults: 0,
+        wireCurrentToolResults: wire.conversationState?.currentMessage?.userInputMessage?.userInputMessageContext?.toolResults?.length ?? 0
+    };
+    for (const message of Array.isArray(input.messages) ? input.messages : []) {
+        if (!Array.isArray(message?.content)) continue;
+        for (const block of message.content) {
+            if (message.role === 'assistant') {
+                if (block?.type === 'thinking' && typeof block.signature === 'string' && block.signature.length) shape.signedThinkingBlocks++;
+                if (block?.type === 'redacted_thinking') shape.redactedThinkingBlocks++;
+            } else if (message.role === 'user' && block?.type === 'tool_result') {
+                shape.inputToolResults++;
+            }
+        }
+    }
+    for (const entry of wire.conversationState?.history || []) {
+        if (entry.assistantResponseMessage?.reasoningContent) shape.wireReasoningMessages++;
+        shape.wireHistoryToolResults += entry.userInputMessage?.userInputMessageContext?.toolResults?.length ?? 0;
+    }
+    return shape;
+}
 
 /** One bounded JSON log per attempt. No credentials, prompts, tool arguments, or images. */
 export function createKiroRequestTrace(service, model, options, placeholderToolName) {
@@ -18,12 +45,14 @@ export function createKiroRequestTrace(service, model, options, placeholderToolN
     const origin = Number.isFinite(timing.startedAt) ? timing.startedAt : started;
     const sinceOrigin = () => Math.round(performance.now() - origin);
     const record = { requestId: timing.traceId, attempt: timing.attempt, startedAt: new Date().toISOString(),
+        messageId: options.kiroMessageId,
         account: createHash('sha256').update(String(service.uuid || 'standalone')).digest('hex').slice(0, 16),
         model: String(model).slice(0, 128), attemptStartMs: Math.round(started - origin) };
     const placeholderIds = new Set();
     let placeholderOpen = false;
     let finished = false;
     return {
+        requestShape(input, wire) { record.requestShape = summarizeRequestShape(input, wire); },
         headers() { record.headersMs ??= sinceOrigin(); },
         accept(event) {
             if (['content', 'reasoning', 'toolUse'].includes(event.type)) record.firstEventMs ??= Math.round(performance.now() - started);
@@ -55,7 +84,14 @@ export function createKiroRequestTrace(service, model, options, placeholderToolN
             if (event.type === 'metadata') {
                 const usage = readKiroTokenUsage(event.data.tokenUsage);
                 if (usage) record.usage = { ...record.usage, ...usage };
-                if (typeof event.data.stopReason === 'string') record.stopReason = event.data.stopReason.slice(0, 64);
+                const reason = getKiroMetadataStopReason(event.data);
+                if (reason === 'refusal') {
+                    record.stopReason = 'refusal';
+                    if (readKiroRefusalDetails(event.data).category === 'reasoning_extraction') record.refusalCategory = 'reasoning_extraction';
+                    else record.refusalCategory ??= 'other';
+                } else if (record.stopReason !== 'refusal' && reason) {
+                    record.stopReason = reason;
+                }
             }
             if (event.type === 'metering') Object.assign(record, readKiroMetering({ usage: event.data.credit_usage,
                 unit: event.data.credit_unit, unitPlural: event.data.credit_unit_plural }));
@@ -67,7 +103,9 @@ export function createKiroRequestTrace(service, model, options, placeholderToolN
             record.transport = options._kiroTraceTransport || (options._transportContext?.kind === 'kiro-sidecar'
                 ? options._transportContext.tlsSidecar ? 'kiro-sidecar+tls-sidecar' : 'kiro-sidecar' : 'direct');
             record.status = Number(error?.response?.status || error?.status || (error ? 502 : 200));
-            record.outcome = options.signal?.aborted ? 'cancelled' : error ? 'error' : complete ? 'completed' : 'interrupted';
+            record.outcome = options.signal?.aborted ? 'cancelled'
+                : record.stopReason === 'refusal' ? 'refused'
+                : error ? 'error' : complete ? 'completed' : 'interrupted';
             record.errorKind = error?.kiroErrorKind || error?.code;
             record.usageSource = record.usage ? 'provider' : 'unreported';
             logger.info(`[Kiro Trace] ${JSON.stringify(record)}`);

@@ -57,6 +57,36 @@ describe('minimal, opt-in Kiro prompt policy', () => {
         expect(current(result).content).toContain('[Earlier tool result (error) omitted from history]\nfailed output');
         expect(current(result).userInputMessageContext.toolResults).toBeUndefined();
     });
+    test.each([false, true])('client system blocks retain their text and paragraph boundary, history=%p', async multiTurn => {
+        const system = freezeDeep([{ type: 'text', text: 'Attribution marker' },
+            { type: 'text', text: '# Harness\nFollow the client rules.  ', cache_control: { type: 'ephemeral' } }]);
+        const messages = multiTurn ? [{ role: 'user', content: 'hello' }, { role: 'assistant', content: 'answer' },
+            { role: 'user', content: 'next' }] : body().messages;
+        const result = await backend().buildCodewhispererRequest(messages, model, null, system);
+        const first = result.conversationState.history?.[0]?.userInputMessage ?? current(result);
+        expect(first.content).toBe('Attribution marker\n\n# Harness\nFollow the client rules.  \n\nhello');
+        expect(result).not.toHaveProperty('systemPrompt');
+        expect(result).not.toHaveProperty('instructions');
+    });
+
+    test('orphan results inside history are inlined while adjacent valid results stay structured', async () => {
+        const messages = freezeDeep([
+            { role: 'user', content: 'Inspect the input' },
+            { role: 'assistant', content: [{ type: 'tool_use', id: 'known', name: 'read_file', input: {} }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'known', content: 'paired payload' },
+                { type: 'tool_result', tool_use_id: 'no-longer-in-history', content: 'orphan payload', is_error: true }] },
+            { role: 'assistant', content: 'Reviewed the input' },
+            { role: 'user', content: 'Finish' }
+        ]);
+        const result = await backend().buildCodewhispererRequest(messages, model, [tool()]);
+        const historyTurn = result.conversationState.history[2].userInputMessage;
+        expect(historyTurn.content).toBe('[Earlier tool result (error) omitted from history]\norphan payload');
+        expect(historyTurn.userInputMessageContext.toolResults).toEqual([
+            { toolUseId: 'known', status: 'success', content: [{ text: 'paired payload' }] }
+        ]);
+        expect(JSON.stringify(result)).not.toContain('no-longer-in-history');
+    });
+
     test('a single-turn client prompt is retained exactly once', async () => {
         const result = await backend().buildCodewhispererRequest(body().messages, model, null, 'Client-owned system');
         expect(current(result).content).toBe('Client-owned system\n\nhello');
@@ -230,7 +260,8 @@ describe('thinking transport selection', () => {
         ['gpt-5.6-sol', undefined, { KIRO_THINKING_PROMPT_MODE: 'legacy' }, false],
         ['claude-opus-5.5', { output_config: { effort: 'xhigh' } }, {}, false],
         ['claude-sonnet-5.5', undefined, {}, false],
-        ['claude-opus-5.5', { output_config: { effort: 'xhigh' } }, { KIRO_THINKING_PROMPT_MODE: 'legacy' }, true]
+        ['claude-opus-5.5', { output_config: { effort: 'xhigh' } }, { KIRO_THINKING_PROMPT_MODE: 'legacy' }, false],
+        ['claude-sonnet-5.5', undefined, { KIRO_THINKING_PROMPT_MODE: 'legacy' }, false]
     ])('%s fields=%p mode=%p selects legacy XML=%s', (name, fields, config, expected) => {
         expect(shouldUseKiroThinkingPrompt(name, fields, config)).toBe(expected);
     });
@@ -246,6 +277,23 @@ describe('thinking transport selection', () => {
         const result = await backend().buildCodewhispererRequest(body().messages, 'claude-sonnet-4.6', null, null, { type: 'enabled', budget_tokens: 10000 });
         expect(result.additionalModelRequestFields).toEqual({ output_config: { effort: 'medium' }, thinking: { type: 'adaptive' } });
         expect(current(result).content).toBe('hello');
+    });
+    test.each(['claude-opus-5-5', 'claude-sonnet-5-5'])('%s keeps native effort and tool history without legacy XML', async name => {
+        const messages = [
+            { role: 'user', content: 'Inspect the file.' },
+            { role: 'assistant', content: [
+                { type: 'thinking', thinking: 'historical-plan', signature: 'opaque-signature' },
+                { type: 'tool_use', id: 't', name: 'read_file', input: { path: 'file' } }
+            ] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'file data' }] }
+        ];
+        const result = await backend({ KIRO_THINKING_PROMPT_MODE: 'legacy' })
+            .buildCodewhispererRequest(messages, name, [tool()], 'Client rules', { type: 'adaptive' }, { effort: 'high' });
+        expect(result.additionalModelRequestFields).toEqual({ output_config: { effort: 'high' } });
+        expect(result.conversationState.history[0].userInputMessage.content).toBe('Client rules\n\nInspect the file.');
+        expect(result.conversationState.history[1].assistantResponseMessage.toolUses[0]).toMatchObject({ toolUseId: 't', name: 'read_file' });
+        expect(current(result).userInputMessageContext.toolResults[0]).toMatchObject({ toolUseId: 't' });
+        expect(serializedText(result)).not.toMatch(/<thinking[_>]|historical-plan|opaque-signature/);
     });
     test.each(['low', 'high'])('adaptive %s sends native thinking and the requested wire effort without XML', async effort => {
         const result = await backend().buildCodewhispererRequest(body().messages, 'claude-sonnet-4.6', null, null, { type: 'adaptive', effort });

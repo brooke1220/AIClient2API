@@ -39,6 +39,23 @@ describe('Kiro native protocol metadata', () => {
         expect(result.content[0]).toEqual({ type: 'thinking', thinking: 'reason', signature: 'sig' });
     });
 
+    test.each(['generateContentStream', 'generateContentStreamBuffered', 'generateContent'])('%s preserves literal backslash-n in native signed thinking', async method => {
+        const first = String.raw`JSON example: {"value":"a\nb"}`;
+        const second = '\nNext line.';
+        const backend = service([frame('reasoningContentEvent', { text: first }),
+            frame('reasoningContentEvent', { text: second }), frame('reasoningContentEvent', { signature: 'synthetic-signature' }),
+            text('answer'), metadata({ stopReason: 'END_TURN' })]);
+        if (method === 'generateContent') {
+            expect((await backend[method](model, request())).content[0]).toEqual({ type: 'thinking',
+                thinking: first + second, signature: 'synthetic-signature' });
+        } else {
+            const events = await collect(backend[method](model, request()));
+            const deltas = events.filter(e => e.type === 'content_block_delta').map(e => e.delta);
+            expect(deltas.filter(d => d.type === 'thinking_delta').map(d => d.thinking).join('')).toBe(first + second);
+            expect(deltas.filter(d => d.type === 'signature_delta')).toEqual([{ type: 'signature_delta', signature: 'synthetic-signature' }]);
+        }
+    });
+
     test('nonstream preserves native thinking signatures, redacted data, and usage', async () => {
         const result = await service([frame('reasoningContentEvent', { text: 'reason' }),
             frame('reasoningContentEvent', { signature: 'opaque-signature' }),
@@ -74,6 +91,8 @@ describe('Kiro native protocol metadata', () => {
 
     test.each([
         ['metadata stop reason', metadata({ stopReason: 'REASONING_EXTRACTION' }), null],
+        ['compact metadata stop reason', metadata({ stopReason: 'REASONINGEXTRACTION' }), null],
+        ['padded snake-case metadata stop reason', metadata({ stop_reason: ' REASONING_EXTRACTION ' }), null],
         ['invalid-state event', frame('invalidStateEvent', { reason: 'REASONING_EXTRACTION', message: 'Conversation cannot continue' }), 'Conversation cannot continue'],
         ['structured stop details', metadata({ stopReason: 'UNRECOGNIZED_REASON', stopDetails: { refusal: { category: 'reasoning_extraction' } } }), null]
     ])('keeps reasoning extraction from %s terminal even with later metadata', async (_, refusal, explanation) => {
@@ -81,6 +100,16 @@ describe('Kiro native protocol metadata', () => {
             { KIRO_REQUIRE_STOP_REASON: true });
         expect(await backend.generateContent(model, request())).toMatchObject({ content: [], stop_reason: 'refusal',
             stop_sequence: null, stop_details: { type: 'refusal', category: 'reasoning_extraction', explanation }, usage });
+        expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
+    });
+
+    test('a specific refusal code survives generic categories in subsequent metadata', async () => {
+        const backend = service([metadata({ stopReason: 'REASONING_EXTRACTION', stopDetails: { refusal: { category: 'policy' } } }),
+            metadata({ stopReason: 'CONTENT_FILTERED', stopDetails: { refusal: { category: 'other', explanation: 'Completion stopped' } } })]);
+        const result = await backend.generateContent(model, request());
+        expect(result).toMatchObject({ stop_reason: 'refusal', stop_details: {
+            type: 'refusal', category: 'reasoning_extraction', explanation: 'Completion stopped'
+        } });
         expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
     });
 

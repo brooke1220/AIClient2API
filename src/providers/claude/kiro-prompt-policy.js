@@ -23,6 +23,14 @@ export function appendKiroPromptAdditions(prompt, additions) {
     return result;
 }
 
+/** The legacy endpoint takes one text prefix, not native Claude system blocks. */
+export function flattenKiroSystemPrompt(system) {
+    const content = Array.isArray(system) || typeof system === 'string' ? system : system?.content;
+    if (!Array.isArray(content)) return typeof content === 'string' ? content : '';
+    return content.map(block => typeof block === 'string' ? block : block?.type == null || block.type === 'text' ? block?.text : undefined)
+        .filter(value => typeof value === 'string' && value.length > 0).join('\n\n');
+}
+
 export function getKiroIdentityPrompt(config = {}) {
     return typeof config.KIRO_IDENTITY_PROMPT === 'string' ? config.KIRO_IDENTITY_PROMPT.trim() : '';
 }
@@ -35,11 +43,10 @@ export function shouldUseKiroThinkingPrompt(model, additionalFields, config = {}
     }
     // Claude's legacy XML must never be injected into another model family.
     if (mode === 'off' || !/^claude[-.]/i.test(String(model).replace(/^[^:]+:/, ''))) return false;
-    if (mode === 'legacy') return true;
-    // Effort adjusts intensity; it is not an activation control. Only native
-    // thinking (always on for some models, or an explicit thinking.type) makes
-    // the XML redundant.
+    // Always-on models do not need an activation prompt, even in legacy mode.
     if (isKiroAlwaysOnThinkingModel(model)) return false;
+    if (mode === 'legacy') return true;
+    // Effort adjusts intensity; an explicit native type controls activation.
     const nativeType = additionalFields?.thinking?.type;
     const hasNativeThinkingControl = typeof nativeType === 'string'
         && ['enabled', 'adaptive', 'disabled'].includes(nativeType.trim().toLowerCase());

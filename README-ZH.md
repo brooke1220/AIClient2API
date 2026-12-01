@@ -505,7 +505,11 @@ docker compose -f docker/docker-compose.build.yml up -d --build
 4. **重要提示**：Kiro 服务使用政策已更新，请访问官方网站查看最新使用限制和条款
 
 #### Kiro 扩展思考 (Claude 模型)
-AIClient2API 在使用路由到 `claude-kiro-oauth` 的 Claude 兼容请求 (`/v1/messages`) 或 OpenAI 兼容请求 (`/v1/chat/completions`) 时支持思考请求适配。默认 `KIRO_THINKING_PROMPT_MODE=auto`：只有显式原生 thinking 控制才会替代 XML 启用提示，不能仅凭存在 effort 字段就判定思考已启用。当前模型映射只构造 effort，因此 Claude 的显式思考请求继续保留兼容 XML；不向其他模型注入 Claude XML。自适应请求的兼容 XML 与结构化 effort 使用统一解析后的强度来源，保留原有 XML 格式，不擅自试验新的启用格式。结构化 effort 不等同于原生 extended-thinking 开关或独立预算，须按实际模型验收。
+AIClient2API 在 `claude-kiro-oauth` 的 Claude 兼容接口 (`/v1/messages`) 和 OpenAI 兼容接口 (`/v1/chat/completions`) 上按模型适配思考请求。Opus 5.5 和 Sonnet 5.5 使用 Kiro 的原生常开思考和结构化 `output_config.effort`，任何模式下都不附加网关的旧版 `<thinking_mode>` 提示。支持 `thinking.type` 的模型在 `auto` 模式下使用显式原生控制，其余需要兼容提示的 Claude 模型仍可使用 XML。
+
+遇到 `REASONING_EXTRACTION` 时，先确认请求经过 AIClient2API 的 `claude-kiro-oauth` 路由，再用 Claude Code 显示的 Message ID 在 AIClient2API 日志中查找 `Upstream refusal`。启用 `KIRO_REQUEST_TRACE: true` 后，可按 `messageId` 查看尝试序号 `attempt`、结果 `refused`、`refusalCategory` 和 `requestShape`。`requestShape` 只记录进入 Kiro 适配层的 system 块数、签名/不透明思考块数，以及序列化前后的结构计数，不记录提示词、签名、工具参数或结果正文。每次 Claude Code 重新发出的请求会生成新的 Message ID。若前置网关改写了 Message ID，可用时间、模型和用量关联两侧日志。网关保留已确认的上游拒绝，不把它当成网络错误重试。
+
+当前 `GenerateAssistantResponse` 路径仍把客户端 system 放在首条用户输入前，多块 system 按原顺序保留段落边界。有效工具结果保持结构化，历史中无法与前一个助手轮次配对的结果保留为带状态的文本。返回客户端的原生签名思考块原样传递；旧路径不把客户端回传的 `thinking` 或 `redacted_thinking` 转成普通文本，也不把未验证来源的签名跨端点转发。
 
 **Claude 兼容接口 (`/v1/messages`)**:
 ```bash
@@ -556,7 +560,7 @@ curl http://localhost:3000/claude-kiro-oauth/v1/chat/completions \
 | `KIRO_TOOL_DESCRIPTION_MODE` | `reference` | 超长说明完整转移并引用；`error` 则返回 400。没有静默截断模式。 |
 | `KIRO_TOOL_SIZE_HINTS` | `true` | 仅向同时具备文件修改、内容参数信号的工具增加条件性提醒。 |
 | `KIRO_TOOL_ARG_SOFT_LIMIT_BYTES` | `16384` | 大参数提醒的参考大小（UTF-8 字节），不是上游硬限制，也不是工具参数裁剪规则。 |
-| `KIRO_THINKING_PROMPT_MODE` | `auto` | `auto` 保留必要的思考启用 XML，不把 effort 当启用证据；`legacy` 强制兼容 XML；`off` 不添加网关 XML，但不删除客户端指令或结构化 effort。 |
+| `KIRO_THINKING_PROMPT_MODE` | `auto` | `auto` 在没有原生思考控制时使用兼容 XML。`legacy` 强制兼容 XML，原生常开思考的模型除外。`off` 禁用网关 XML，保留客户端指令和结构化 effort。 |
 | `KIRO_TRUNCATION_RECOVERY` | `true` | 仅对网关实际观察到 `max_tokens` 正常结束的纯正文响应，在匹配的后续历史里补充截断说明。不猜测普通 EOF，不修复或重放工具调用。 |
 
 Claude 强度来源的优先级为 `reasoning_effort` > `output_config.effort` > 已启用思考中的 `thinking.effort` > 模型默认值。空白值不遮蔽下一来源；不支持的强度继续按已有模型规则回退，不向未支持的模型添加扩展字段。

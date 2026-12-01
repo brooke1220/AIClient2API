@@ -1,5 +1,6 @@
 import { TextDecoder } from 'node:util';
 import { applyKiroStreamExceptionPolicy, isKiroExceptionEventType } from './kiro-error-policy.js';
+import { isKiroReasoningExtraction } from './kiro-response-metadata.js';
 /** Strict AWS Event Stream decoding. No resynchronization after corruption. */
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
     let crc = value;
@@ -201,12 +202,13 @@ export function decodeKiroFramesResilient(buffer, maxFrameBytes = 32 * 1024 * 10
 
 export function normalizeKiroStopReason(value) {
     if (typeof value !== 'string') return null;
+    if (isKiroReasoningExtraction(value)) return 'refusal';
     const normalized = value.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
     // PAUSE_TURN has no client-side continuation through Kiro; Kiro IDE ends the turn on it.
     const reasons = { stop: 'end_turn', end_turn: 'end_turn', pause_turn: 'end_turn', tool_use: 'tool_use', tool_calls: 'tool_use',
         max_tokens: 'max_tokens', max_output_tokens: 'max_tokens', length: 'max_tokens',
         model_context_window_exceeded: 'max_tokens', stop_sequence: 'stop_sequence',
-        content_filtered: 'refusal', refusal: 'refusal', reasoning_extraction: 'refusal' };
+        content_filtered: 'refusal', refusal: 'refusal' };
     return Object.hasOwn(reasons, normalized) ? reasons[normalized] : null;
 }
 

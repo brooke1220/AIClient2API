@@ -12,6 +12,7 @@ jest.mock('../src/utils/logger.js', () => ({
 import logger from '../src/utils/logger.js';
 import '../src/converters/register-converters.js';
 import { KiroApiServiceAdapter } from '../src/providers/adapter.js';
+import { KiroApiService } from '../src/providers/claude/claude-kiro.js';
 import { KiroToolAssembler } from '../src/providers/claude/kiro-tool-assembler.js';
 import { createKiroRequestTrace } from '../src/providers/claude/kiro-request-trace.js';
 import { handleStreamRequest } from '../src/utils/common.js';
@@ -142,6 +143,37 @@ describe('Kiro upstream trace classification', () => {
         expect(allTraceLogs()).toBe('');
         expect(kiroTiming).not.toHaveProperty('traceId');
         expect(kiroTiming).not.toHaveProperty('toolTraces');
+    });
+
+    test('a Kiro content-filter refusal has one terminal and links the Claude message ID to one attempt', async () => {
+        const refusal = frame('metadataEvent', {
+            stopDetails: { refusal: { category: 'REASONING_EXTRACTION', explanation: 'The selected model cannot continue this conversation.' } },
+            stopReason: 'CONTENT_FILTERED'
+        });
+        const backend = service([frame('metadataEvent', { stopReason: 'CONTENT_FILTERED' }),
+            refusal, frame('metadataEvent', { stopReason: 'END_TURN' })], { KIRO_REQUEST_TRACE: true });
+        backend.buildCodewhispererRequest = KiroApiService.prototype.buildCodewhispererRequest;
+        const input = { system: [{ type: 'text', text: 'private-system-text' }, { type: 'text', text: 'private-rules' }],
+            messages: [{ role: 'user', content: 'private-user-message' }, { role: 'assistant', content: [
+                { type: 'thinking', thinking: 'private-thought', signature: 'private-signature' },
+                { type: 'redacted_thinking', data: 'private-opaque' },
+                { type: 'tool_use', id: SECRET_ID, name: 'read_example', input: { path: SECRET_ARG } }
+            ] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: SECRET_ID, content: 'private-tool-result' }] }] };
+        const events = await collect(backend.generateContentStream('claude-opus-5.5', input));
+        expect(events.map(event => event.type)).toEqual(['message_start', 'message_delta', 'message_stop']);
+        expect(events[1].delta).toMatchObject({ stop_reason: 'refusal', stop_details: { category: 'reasoning_extraction' } });
+        const messageId = events[0].message.id;
+        const attempts = records('[Kiro Trace]');
+        expect(attempts).toHaveLength(1);
+        expect(attempts[0]).toMatchObject({ messageId, attempt: 1, status: 200, stopReason: 'refusal', outcome: 'refused',
+            refusalCategory: 'reasoning_extraction', requestShape: { systemBlocks: 2, signedThinkingBlocks: 1,
+                redactedThinkingBlocks: 1, inputToolResults: 1, wireCurrentToolResults: 1, wireHistoryToolResults: 0,
+                wireReasoningMessages: 0 } });
+        expect(logs('[Kiro Stream] Upstream refusal:')).toEqual([
+            `[Kiro Stream] Upstream refusal: model=claude-opus-5.5 messageId=${messageId} category=reasoning_extraction`
+        ]);
+        expect(allTraceLogs()).not.toMatch(new RegExp(`private-|${SECRET_ID}|${SECRET_ARG}|The selected model cannot continue`));
+        expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
     });
 });
 

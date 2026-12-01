@@ -18,19 +18,20 @@ export function readKiroMetering(value) {
         ...(typeof value.unitPlural === 'string' && value.unitPlural.length <= 64 ? { credit_unit_plural: value.unitPlural } : {}) };
 }
 
-export const isKiroReasoningExtraction = value => typeof value === 'string' && /^reasoning_extraction$/i.test(value);
+export const isKiroReasoningExtraction = value => typeof value === 'string'
+    && /^reasoning_?extraction$/i.test(value.trim());
 
 /** Map provider metadata to a structured Claude Messages refusal. */
 export function readKiroRefusalDetails(metadata) {
     const stopDetails = metadata.stopDetails ?? metadata.stop_details;
     const refusal = stopDetails?.refusal ?? stopDetails;
     const reason = metadata.stopReason ?? metadata.stop_reason;
-    const category = refusal?.category ?? (isKiroReasoningExtraction(reason) || reason === 'reasoningExtraction'
-        ? 'reasoning_extraction' : null);
+    const normalizedCategory = isKiroReasoningExtraction(reason) || isKiroReasoningExtraction(refusal?.category) ? 'reasoning_extraction'
+        : typeof refusal?.category === 'string' ? refusal.category.trim().slice(0, 64) || null : null;
     const explanation = refusal?.explanation;
     return {
         type: 'refusal',
-        category: typeof category === 'string' ? category.trim().slice(0, 64) || null : null,
+        category: normalizedCategory,
         explanation: typeof explanation === 'string' ? explanation.trim().slice(0, 2048) || null : null
     };
 }

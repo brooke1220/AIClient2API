@@ -51,19 +51,25 @@ export function inlineOrphanToolResults(content, results) {
     return text;
 }
 
+/** A result is valid on the Kiro wire only after its corresponding tool call. */
+export function reconcileKiroToolResults(content, toolResults, previous) {
+    if (!toolResults.length) return { text: content, toolResults };
+    const ids = new Set(previous?.assistantResponseMessage?.toolUses?.map(tool => tool.toolUseId) || []);
+    const kept = [];
+    const orphaned = [];
+    for (const result of toolResults) {
+        (ids.has(result.toolUseId) ? kept : orphaned).push(result);
+    }
+    return { text: inlineOrphanToolResults(content, orphaned), toolResults: kept };
+}
+
 function repairTools(history, current) {
     const repair = (message, previous) => {
         const results = message?.userInputMessageContext?.toolResults;
         if (!results) return;
-        const ids = new Set(previous?.assistantResponseMessage?.toolUses?.map(tool => tool.toolUseId) || []);
-        const kept = [];
-        const orphaned = [];
-        for (const result of results) {
-            if (ids.has(result.toolUseId)) kept.push(result);
-            else orphaned.push(result);
-        }
-        if (orphaned.length) message.content = inlineOrphanToolResults(message.content, orphaned);
-        if (kept.length) message.userInputMessageContext.toolResults = kept;
+        const repaired = reconcileKiroToolResults(message.content, results, previous);
+        if (repaired.toolResults.length !== results.length) message.content = repaired.text;
+        if (repaired.toolResults.length) message.userInputMessageContext.toolResults = repaired.toolResults;
         else delete message.userInputMessageContext.toolResults;
     };
     history.forEach((entry, index) => repair(entry.userInputMessage, history[index - 1]));

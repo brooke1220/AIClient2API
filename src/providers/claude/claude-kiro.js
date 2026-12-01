@@ -5,10 +5,10 @@ import { normalizeKiroImages } from './kiro-images.js';
 import { createKiroSessionContext } from './kiro-session.js';
 import { kiroAccountBudget, kiroBudgetKey } from './kiro-account-budget.js';
 import { createKiroRequestTrace, logKiroToolTrace } from './kiro-request-trace.js';
-import { appendKiroPromptAdditions, getKiroIdentityPrompt, prepareKiroToolDescription, shouldUseKiroThinkingPrompt } from './kiro-prompt-policy.js';
+import { appendKiroPromptAdditions, flattenKiroSystemPrompt, getKiroIdentityPrompt, prepareKiroToolDescription, shouldUseKiroThinkingPrompt } from './kiro-prompt-policy.js';
 import { KiroTruncationRecovery } from './kiro-truncation-recovery.js';
 import { convertKiroUserContent, getKiroHistoryImageMessageWindow, getKiroImagePayloadStats } from './kiro-message-content.js';
-import { buildKiroInferenceConfig, guardKiroPayload, inlineOrphanToolResults, validateKiroGenerationRequest } from './kiro-request-guards.js';
+import { buildKiroInferenceConfig, guardKiroPayload, inlineOrphanToolResults, reconcileKiroToolResults, validateKiroGenerationRequest } from './kiro-request-guards.js';
 import { decodeKiroFrames, getKiroMetadataStopReason, kiroIntegrityError } from './kiro-event-stream.js';
 import { KiroFrameBuffer } from './kiro-frame-buffer.js';
 import { KiroToolAssembler } from './kiro-tool-assembler.js';
@@ -1504,7 +1504,7 @@ async saveCredentialsToFile(filePath, newData) {
         });
         
         // Preserve the client's instructions; identity text is explicitly opt-in.
-        let systemPrompt = appendKiroPromptAdditions(this.getContentText(inSystemPrompt), [getKiroIdentityPrompt(this.config)]);
+        let systemPrompt = appendKiroPromptAdditions(flattenKiroSystemPrompt(inSystemPrompt), [getKiroIdentityPrompt(this.config)]);
         const codewhispererModel = resolveKiroModel(model, this.config);
         const additionalModelRequestFields = buildKiroAdditionalModelRequestFields(codewhispererModel, thinking, outputConfig, reasoningEffort);
 
@@ -1715,9 +1715,9 @@ async saveCredentialsToFile(filePath, newData) {
             
             if (message.role === 'user') {
                 const payload = this._convertUserContent(message.content, distanceFromEnd);
-                const toolResults = payload.toolResults;
+                const { text, toolResults } = reconcileKiroToolResults(payload.text, payload.toolResults, history.at(-1));
                 const userInputMessage = {
-                    content: payload.text,
+                    content: text,
                     modelId: codewhispererModel,
                     origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR
                 };
@@ -1854,14 +1854,7 @@ async saveCredentialsToFile(filePath, newData) {
 
         // A resumed/single-turn request may begin with tool results but no matching
         // assistant tool use. Keep their content and image references as plain text.
-        if (currentToolResults.length) {
-            const previousIds = new Set(history.at(-1)?.assistantResponseMessage?.toolUses?.map(tool => tool.toolUseId) || []);
-            const orphaned = currentToolResults.filter(result => !previousIds.has(result.toolUseId));
-            if (orphaned.length) {
-                currentContent = inlineOrphanToolResults(currentContent, orphaned);
-                currentToolResults = currentToolResults.filter(result => previousIds.has(result.toolUseId));
-            }
-        }
+        ({ text: currentContent, toolResults: currentToolResults } = reconcileKiroToolResults(currentContent, currentToolResults, history.at(-1)));
 
         if (this.config.KIRO_TRUNCATION_RECOVERY !== false) {
             const notice = this._truncationRecovery?.getNotice(codewhispererModel, {
@@ -2787,9 +2780,10 @@ async saveCredentialsToFile(filePath, newData) {
         };
         const clearTimers = () => { clearTimeout(firstTimer); clearTimeout(idleTimer); clearTimeout(totalTimer); };
         const trace = createKiroRequestTrace(this, model, options, KIRO_PLACEHOLDER_TOOL_NAME);
+        trace?.requestShape(body, requestData);
         let attemptError;
         let upstreamComplete = false;
-        let refusalSeen = false;
+        let refusalCategory;
 
         try {
             const axiosConfig = {
@@ -2853,11 +2847,11 @@ async saveCredentialsToFile(filePath, newData) {
                     trace?.accept(event);
                     signal?.throwIfAborted();
                     const stopReason = event.type === 'metadata' ? getKiroMetadataStopReason(event.data) : null;
-                    if (stopReason === 'refusal' && !refusalSeen) {
-                        refusalSeen = true;
-                        logger.info('[Kiro Stream] Received an upstream refusal');
+                    if (stopReason === 'refusal') {
+                        if (readKiroRefusalDetails(event.data).category === 'reasoning_extraction') refusalCategory = 'reasoning_extraction';
+                        else refusalCategory ??= 'other';
                     }
-                    if (refusalSeen && !['metadata', 'usage', 'metering', 'contextUsage', 'tokenUsage'].includes(event.type)) continue;
+                    if (refusalCategory && !['metadata', 'usage', 'metering', 'contextUsage', 'tokenUsage'].includes(event.type)) continue;
                     if (event.type === 'invalidState') {
                         const error = new Error(`[Kiro] InvalidStateEvent: ${event.data.message || event.data.reason || 'unknown'}`);
                         error.kiroInvalidState = event.data;
@@ -2945,7 +2939,7 @@ async saveCredentialsToFile(filePath, newData) {
             // switch credentials, even if destroying a socket reports a reset.
             if (signal?.aborted) throw error;
             // A failure while draining ancillary frames must not replay a confirmed refusal.
-            if (refusalSeen) {
+            if (refusalCategory) {
                 logger.warn('[Kiro Stream] Upstream closed with an error after a refusal; keeping the refusal');
                 return;
             }
@@ -3066,6 +3060,9 @@ async saveCredentialsToFile(filePath, newData) {
             logger.error(`[Kiro] Stream API call failed (Status: ${status}, Code: ${errorCode}):`,  error.message);
             throw error;
         } finally {
+            if (refusalCategory) {
+                logger.info(`[Kiro Stream] Upstream refusal: model=${model} messageId=${options.kiroMessageId ?? 'unavailable'} category=${refusalCategory}`);
+            }
             trace?.finish(attemptError, upstreamComplete);
             clearTimers();
             signal?.removeEventListener('abort', forwardAbort);
@@ -3246,20 +3243,21 @@ async saveCredentialsToFile(filePath, newData) {
             return events;
         };
 
-        const createThinkingDeltaEvents = (thinking) => {
+        const createThinkingDeltaEvents = (thinking, native = false) => {
             if (!thinking) return [];
             streamState.hasThinkingContent = true;
             const events = [];
             // 兼容内联 <thinking> 出现在正文后的情况，保证任一时刻只有一个内容块打开。
             events.push(...stopBlock(streamState.textBlockIndex));
             events.push(...ensureBlockStart('thinking'));
-            // 将转义的换行符转换为真实换行符
-            const decodedThinking = thinking.replace(/(?<!\\)\\n/g, '\n');
-            textForTokenCount.push(decodedThinking);
+            // Only legacy inline text needs unescaping. Native JSON was already decoded;
+            // changing a literal backslash would make its signed content inconsistent.
+            const outputThinking = native ? thinking : thinking.replace(/(?<!\\)\\n/g, '\n');
+            textForTokenCount.push(outputThinking);
             events.push({
                 type: "content_block_delta",
                 index: streamState.thinkingBlockIndex,
-                delta: { type: "thinking_delta", thinking: decodedThinking }
+                delta: { type: "thinking_delta", thinking: outputThinking }
             });
             return events;
         };
@@ -3449,7 +3447,7 @@ async saveCredentialsToFile(filePath, newData) {
 
             // 2. 流式接收并发送每个 content_block_delta
             const upstreamEvents = this.streamApiReal('', finalModel, requestBody, false, 0,
-                { ...options, onUpstreamDispatch: startInputCount });
+                { ...options, kiroMessageId: messageId, onUpstreamDispatch: startInputCount });
             for await (const event of toolStream ? toolStream.transform(upstreamEvents) : upstreamEvents) {
                 // Non-terminal metadata can be read while accounting runs, so queued token work
                 // cannot hide content already waiting in the upstream buffer.
@@ -3476,7 +3474,7 @@ async saveCredentialsToFile(filePath, newData) {
                         yield* pushEvents(ensureBlockStart('thinking'));
                         streamState.hasThinkingContent = true;
                     }
-                    if (event.reasoning) yield* pushEvents(createThinkingDeltaEvents(event.reasoning));
+                    if (event.reasoning) yield* pushEvents(createThinkingDeltaEvents(event.reasoning, true));
                     if (event.redactedContent) {
                         yield* pushEvents(stopBlock(streamState.thinkingBlockIndex));
                         yield* pushEvents(stopBlock(streamState.textBlockIndex));
@@ -3650,7 +3648,8 @@ async saveCredentialsToFile(filePath, newData) {
                         const details = readKiroRefusalDetails(event.data);
                         refusalDetails = {
                             type: 'refusal',
-                            category: details.category ?? refusalDetails?.category ?? null,
+                            category: isKiroReasoningExtraction(refusalDetails?.category) ? refusalDetails.category
+                                : details.category ?? refusalDetails?.category ?? null,
                             explanation: details.explanation ?? refusalDetails?.explanation ?? null
                         };
                         upstreamStopReason = 'refusal';
