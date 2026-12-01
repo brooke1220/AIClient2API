@@ -145,6 +145,34 @@ describe('Kiro upstream trace classification', () => {
         expect(kiroTiming).not.toHaveProperty('toolTraces');
     });
 
+    test('distinguishes requested thinking controls from the effort sent to an always-on model', async () => {
+        const backend = service([text('answer')], { KIRO_REQUEST_TRACE: true });
+        backend.buildCodewhispererRequest = KiroApiService.prototype.buildCodewhispererRequest;
+        const input = { ...request(), thinking: { type: 'adaptive', effort: 'medium' },
+            output_config: { effort: 'high' }, reasoning_effort: ' XHIGH ' };
+        await collect(backend.generateContentStream('claude-opus-5.5', input));
+
+        expect(records('[Kiro Trace]')[0].requestShape.reasoning).toEqual({
+            inputThinkingType: 'adaptive', inputReasoningEffort: 'xhigh', inputOutputEffort: 'high',
+            inputThinkingEffort: 'medium', wireThinkingType: null, wireEffort: 'xhigh'
+        });
+    });
+
+    test('traces an omitted effort and a mapped fallback without leaking unrecognized input values', async () => {
+        const run = async input => {
+            const backend = service([text('answer')], { KIRO_REQUEST_TRACE: true });
+            backend.buildCodewhispererRequest = KiroApiService.prototype.buildCodewhispererRequest;
+            await collect(backend.generateContentStream('claude-sonnet-5', { ...request(), ...input }));
+        };
+        await run({ thinking: { type: 'disabled' } });
+        await run({ thinking: { type: 'adaptive' }, output_config: { effort: 'private-unrecognized-effort' } });
+
+        const attempts = records('[Kiro Trace]');
+        expect(attempts[0].requestShape.reasoning).toMatchObject({ inputOutputEffort: null, wireThinkingType: 'disabled', wireEffort: null });
+        expect(attempts[1].requestShape.reasoning).toMatchObject({ inputOutputEffort: 'unrecognized', wireThinkingType: 'adaptive', wireEffort: 'medium' });
+        expect(allTraceLogs()).not.toContain('private-unrecognized-effort');
+    });
+
     test('a Kiro content-filter refusal has one terminal and links the Claude message ID to one attempt', async () => {
         const refusal = frame('metadataEvent', {
             stopDetails: { refusal: { category: 'REASONING_EXTRACTION', explanation: 'The selected model cannot continue this conversation.' } },

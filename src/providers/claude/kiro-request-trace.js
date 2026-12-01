@@ -6,14 +6,33 @@ import { getKiroMetadataStopReason } from './kiro-event-stream.js';
 import { hasKiroToolArguments } from './kiro-tool-assembler.js';
 
 const MAX_TRACED_TOOL_CALLS = 64;
+const THINKING_TYPES = new Set(['adaptive', 'enabled', 'disabled']);
+const EFFORT_LEVELS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function traceEnum(value, allowed) {
+    if (value == null) return null;
+    if (typeof value !== 'string') return 'unrecognized';
+    const normalized = value.trim().toLowerCase();
+    if (!normalized) return null;
+    return allowed.has(normalized) ? normalized : 'unrecognized';
+}
 
 function summarizeRequestShape(input, wire) {
     const system = input.system;
+    const modelFields = wire.additionalModelRequestFields;
     const shape = {
         systemBlocks: Array.isArray(system) ? system.length : typeof system === 'string' && system.length > 0 ? 1 : 0,
         signedThinkingBlocks: 0, redactedThinkingBlocks: 0, inputToolResults: 0,
         wireReasoningMessages: 0, wireHistoryToolResults: 0,
-        wireCurrentToolResults: wire.conversationState?.currentMessage?.userInputMessage?.userInputMessageContext?.toolResults?.length ?? 0
+        wireCurrentToolResults: wire.conversationState?.currentMessage?.userInputMessage?.userInputMessageContext?.toolResults?.length ?? 0,
+        reasoning: {
+            inputThinkingType: traceEnum(input.thinking?.type, THINKING_TYPES),
+            inputReasoningEffort: traceEnum(input.reasoning_effort, EFFORT_LEVELS),
+            inputOutputEffort: traceEnum(input.output_config?.effort, EFFORT_LEVELS),
+            inputThinkingEffort: traceEnum(input.thinking?.effort, EFFORT_LEVELS),
+            wireThinkingType: traceEnum(modelFields?.thinking?.type, THINKING_TYPES),
+            wireEffort: traceEnum(modelFields?.output_config?.effort ?? modelFields?.reasoning?.effort, EFFORT_LEVELS)
+        }
     };
     for (const message of Array.isArray(input.messages) ? input.messages : []) {
         if (!Array.isArray(message?.content)) continue;
