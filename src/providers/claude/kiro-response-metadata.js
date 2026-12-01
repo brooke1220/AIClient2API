@@ -18,9 +18,19 @@ export function readKiroMetering(value) {
         ...(typeof value.unitPlural === 'string' && value.unitPlural.length <= 64 ? { credit_unit_plural: value.unitPlural } : {}) };
 }
 
-export function kiroRefusalText(metadata) {
-    const refusal = metadata?.stopDetails?.refusal;
-    const details = [refusal?.category, refusal?.explanation]
-        .filter(value => typeof value === 'string' && value.trim()).map(value => value.trim().slice(0, 2048));
-    return details.join(': ') || 'The upstream model declined to answer this request.';
+export const isKiroReasoningExtraction = value => typeof value === 'string' && /^reasoning_extraction$/i.test(value);
+
+/** Map provider metadata to a structured Claude Messages refusal. */
+export function readKiroRefusalDetails(metadata) {
+    const stopDetails = metadata.stopDetails ?? metadata.stop_details;
+    const refusal = stopDetails?.refusal ?? stopDetails;
+    const reason = metadata.stopReason ?? metadata.stop_reason;
+    const category = refusal?.category ?? (isKiroReasoningExtraction(reason) || reason === 'reasoningExtraction'
+        ? 'reasoning_extraction' : null);
+    const explanation = refusal?.explanation;
+    return {
+        type: 'refusal',
+        category: typeof category === 'string' ? category.trim().slice(0, 64) || null : null,
+        explanation: typeof explanation === 'string' ? explanation.trim().slice(0, 2048) || null : null
+    };
 }

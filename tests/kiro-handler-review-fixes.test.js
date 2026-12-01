@@ -346,7 +346,9 @@ describe('error status precedence', () => {
         if (mode === 'stream') {
             await handleStreamRequest(res, backend, MODEL, body(), 'claude', 'openai-qwen-oauth', 'none', null, manager, 'node', null,
                 { CONFIG: {}, currentRetry: 0, maxRetries: 0 });
-            expect(res.write.mock.calls.flat().join('')).toContain('"type":"rate_limit_error"');
+            expect(res.writeHead).toHaveBeenCalledWith(429, { 'Content-Type': 'application/json' });
+            expect(JSON.parse(res.end.mock.calls[0][0]).error.type).toBe('rate_limit_error');
+            expect(res.write).not.toHaveBeenCalled();
         } else {
             await handleUnaryRequest(res, backend, MODEL, body(), 'claude', 'openai-qwen-oauth', 'none', null, manager, 'node', null,
                 { CONFIG: {}, currentRetry: 0, maxRetries: 0 });

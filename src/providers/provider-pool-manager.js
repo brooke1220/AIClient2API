@@ -19,6 +19,7 @@ import {
 import { broadcastEvent } from '../ui-modules/event-broadcast.js';
 import { ENDPOINT_TYPE } from '../utils/common.js';
 import { quotaFamilyForModel } from './gemini/antigravity-quota-family.js';
+import { isAntigravityPoolPaused } from './gemini/antigravity-pool-guard.js';
 import { KiroSessionAffinity } from './claude/kiro-session.js';
 import { kiroAccountBudget, kiroBudgetKeyForConfig } from './claude/kiro-account-budget.js';
 import { kiroModelCapabilityScope } from './claude/kiro-model-cache.js';
@@ -33,6 +34,11 @@ function kiroPauseSnapshot(provider, config) {
         config.scheduledRecoveryTime, config.isDisabled, config.needsRefresh,
         config.lastErrorTime, config.lastErrorMessage
     ]);
+}
+
+function isProviderPoolPaused(providerType) {
+    return isAntigravityPoolPaused() && (providerType === MODEL_PROVIDER.ANTIGRAVITY ||
+        providerType?.startsWith(`${MODEL_PROVIDER.ANTIGRAVITY}-`));
 }
 
 function getCustomModelAliasesForProvider(config, providerType) {
@@ -73,18 +79,18 @@ export class ProviderPoolManager {
         'gemini-antigravity': 'gemini-3-flash',
         'claude-custom': 'claude-sonnet-4-5',
         'claude-kiro-oauth': 'claude-sonnet-4-5',
-        'openai-custom': 'gpt-5.5',
-        'atlascloud': 'gpt-5.5',
-        'qiniu': 'gpt-5.5',
+        'openai-custom': 'gpt-5.6-luna',
+        'atlascloud': 'gpt-5.6-luna',
+        'qiniu': 'gpt-5.6-luna',
         'apimart': 'gpt-5',
-        'fenno': 'gpt-5.5',
+        'fenno': 'gpt-5.6-luna',
         'openai-qwen-oauth': 'qwen3-coder-plus',
         'openai-iflow': 'qwen3-max',
         'openai-codex-oauth': 'gpt-5',
-        'openaiResponses-custom': 'gpt-5.5',
+        'openaiResponses-custom': 'gpt-5.6-luna',
         'grok-web': 'grok-4.3',
         'grok-cli-oauth': 'grok-4.3',
-        'forward-api': 'gpt-5.5',
+        'forward-api': 'gpt-5.6-luna',
         'github-copilot': 'gpt-4.1'
     };
 
@@ -702,6 +708,7 @@ export class ProviderPoolManager {
      * @private
      */
     async _refreshNodeToken(providerType, providerStatus, force = false) {
+        if (isProviderPoolPaused(providerType)) return;
         const currentConfig = () => isKiroProviderType(providerType)
             ? providerStatus.state._slotConfig || providerStatus.config : providerStatus.config;
         let config = currentConfig();
@@ -781,6 +788,7 @@ export class ProviderPoolManager {
             }
 
         } catch (error) {
+            if (error.stopCredentialRetry) return;
             config = currentConfig();
             if (isKiroProviderType(providerType) && getKiroAccountUnavailableError(providerType, config, { allowUnhealthy: true, allowNeedsRefresh: true })) throw error;
             this._log('error', `Token refresh failed for node ${this._getDisplayName(config)}: ${error.message}`);
@@ -1279,6 +1287,7 @@ export class ProviderPoolManager {
      * @private
      */
     async _doSelectProvider(providerType, requestedModel, options) {
+        if (isProviderPoolPaused(providerType)) return null;
         const availableProviders = this.providerStatus[providerType] || [];
         
         // 检查并恢复已到恢复时间的提供商
@@ -1897,6 +1906,17 @@ export class ProviderPoolManager {
                                     : null,
                                 discoverySource
                             });
+                        }
+
+                        // 若未显式限制 supportedModels，将上游实际发现的模型也并入目录，避免本地列表滞后
+                        if (configuredSupportedModels.length === 0) {
+                            const discoveredUpstreamModels = accountAvailability
+                                .filter(account => account.discoverySource === 'upstream' && account.modelIds)
+                                .flatMap(account => [...account.modelIds])
+                                .filter(model => !customAliases.has(model));
+                            if (discoveredUpstreamModels.length > 0) {
+                                models = normalizeModelIds([...models, ...discoveredUpstreamModels]);
+                            }
                         }
 
                         if (includeUnavailable) {
@@ -2634,6 +2654,7 @@ export class ProviderPoolManager {
             }
             
             for (const providerStatus of this.providerStatus[providerType]) {
+                if (isProviderPoolPaused(providerType)) break;
                 const providerConfig = providerStatus.config;
                 if (getKiroAccountUnavailableError(providerType, providerConfig, { allowUnhealthy: true })) continue;
 
@@ -2688,7 +2709,7 @@ export class ProviderPoolManager {
                     }
 
                 } catch (error) {
-                    if (isKiroProviderType(providerType) && error.isKiroAccountUnavailable) continue;
+                    if (error.stopCredentialRetry || (isKiroProviderType(providerType) && error.isKiroAccountUnavailable)) continue;
                     this._log('error', `Health check for ${this._getDisplayName(providerConfig)} (${providerType}) failed: ${error.message}`);
                     // If a health check fails, mark it unhealthy, which will update error count and lastErrorTime
                     this.markProviderUnhealthy(providerType, providerConfig, error.message);
@@ -2751,6 +2772,7 @@ export class ProviderPoolManager {
         let failCount = 0;
         
         for (const { providerType, provider, uuid, customName } of providersToCheck) {
+            if (isProviderPoolPaused(providerType)) continue;
             // A previous probe can change another node while this batch runs.
             if (getKiroAccountUnavailableError(providerType, provider.config, { allowUnhealthy: true })) continue;
             const providerCheckStart = Date.now();
@@ -2778,7 +2800,7 @@ export class ProviderPoolManager {
                     this.markProviderHealthy(providerType, provider.config, false, result.modelName);
                 }
             } catch (error) {
-                if (isKiroProviderType(providerType) && error.isKiroAccountUnavailable) continue;
+                if (error.stopCredentialRetry || (isKiroProviderType(providerType) && error.isKiroAccountUnavailable)) continue;
                 const checkDuration = Date.now() - providerCheckStart;
                 failCount++;
                 this._log('error', `[ScheduledHealthCheck] ${displayName} (${providerType}) EXCEPTION: ${error.message} (${checkDuration}ms)`);
@@ -2974,7 +2996,7 @@ export class ProviderPoolManager {
                 return result;
             } catch (error) {
                 clearTimeout(timeoutId);
-                if (kiroHealthCheck && error.isKiroAccountUnavailable) throw error;
+                if (error.stopCredentialRetry || (kiroHealthCheck && error.isKiroAccountUnavailable)) throw error;
                 lastError = error;
             }
         }

@@ -69,6 +69,31 @@ describe('minimal, opt-in Kiro prompt policy', () => {
         expect(result.conversationState.history[0].userInputMessage.content).toBe('Client-owned system\n\nfirst');
         expect(current(result).content).toBe('next');
     });
+    test('assistant history keeps visible text and tool pairing without flattening structured thinking', async () => {
+        const messages = freezeDeep([
+            { role: 'user', content: 'Inspect file' },
+            { role: 'assistant', content: [{ type: 'thinking', thinking: 'internal-thought', signature: 'signed-thought' }] },
+            { role: 'assistant', content: [{ type: 'redacted_thinking', data: 'opaque-thought' }, { type: 'text', text: 'I will read it.' },
+                { type: 'tool_use', id: 't', name: 'read_file', input: { path: 'file' } }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'file data' }] }
+        ]);
+        const result = await backend().buildCodewhispererRequest(messages, model, [tool()], 'Client rules');
+        expect(result.conversationState.history).toHaveLength(2);
+        expect(result.conversationState.history[0].userInputMessage.content).toBe('Client rules\n\nInspect file');
+        expect(result.conversationState.history[1].assistantResponseMessage).toEqual({ content: 'I will read it.',
+            toolUses: [{ toolUseId: 't', name: 'read_file', input: { path: 'file' } }] });
+        expect(current(result).userInputMessageContext.toolResults).toEqual([{ toolUseId: 't', status: 'success', content: [{ text: 'file data' }] }]);
+        expect(JSON.stringify(result)).not.toMatch(/internal-thought|signed-thought|opaque-thought|<thinking>/);
+    });
+    test('trailing assistant content retains the visible prefill without structured thinking', async () => {
+        const messages = [{ role: 'user', content: 'Continue the example' }, { role: 'assistant', content: [
+            { type: 'thinking', thinking: 'internal-thought' }, { type: 'text', text: 'Visible prefill' }
+        ] }];
+        const result = await backend().buildCodewhispererRequest(messages, model);
+        expect(result.conversationState.history.at(-1).assistantResponseMessage.content).toBe('Visible prefill');
+        expect(current(result).content).toBe('Continue');
+        expect(serializedText(result)).not.toMatch(/internal-thought|<thinking>/);
+    });
     test.each([null, 'Client rules'])('assistant-first history keeps a minimal user-first shape with system=%p', async system => {
         const messages = [{ role: 'assistant', content: 'resumed answer' }, { role: 'user', content: 'continue' }];
         const result = await backend().buildCodewhispererRequest(messages, model, null, system);

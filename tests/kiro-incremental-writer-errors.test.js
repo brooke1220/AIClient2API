@@ -29,6 +29,20 @@ const run = (res, backend, protocol = 'claude', config = {}) => handleStreamRequ
     { CONFIG: { SSE_HEARTBEAT_INTERVAL_MS: 0, EMPTY_RESPONSE_MAX_RETRIES: 0, ...config }, maxRetries: 0 });
 afterEach(() => jest.restoreAllMocks());
 
+test('Claude receives one refusal event and no duplicate error or retry', async () => {
+    const retry = jest.spyOn(services, 'getApiServiceWithFallback');
+    const refusal = frame('invalidStateEvent', { reason: 'REASONING_EXTRACTION', message: 'Conversation cannot continue' });
+    const backend = service([refusal, refusal]);
+    const res = response();
+    await run(res, backend, 'claude', { EMPTY_RESPONSE_MAX_RETRIES: 2 });
+    const wire = res.write.mock.calls.map(([record]) => record).join('');
+    expect(wire.match(/event: \S+/g)).toEqual(['event: message_start', 'event: message_delta', 'event: message_stop']);
+    expect(wire).toContain('"stop_reason":"refusal"');
+    expect(wire.match(/Conversation cannot continue/g)).toHaveLength(1);
+    expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
+    expect(retry).not.toHaveBeenCalled();
+});
+
 test.each(['claude', 'openai', 'openaiResponses'])('%s reports accepted partial tools and never retries the response', async protocol => {
     const retry = jest.spyOn(services, 'getApiServiceWithFallback');
     const error = Object.assign(kiroIntegrityError('incomplete tool argument JSON'), { kiroIncrementalToolFailure: true });

@@ -200,12 +200,21 @@ export function decodeKiroFramesResilient(buffer, maxFrameBytes = 32 * 1024 * 10
 }
 
 export function normalizeKiroStopReason(value) {
-    if (!value) return null;
-    const normalized = String(value).replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
+    if (typeof value !== 'string') return null;
+    const normalized = value.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
     // PAUSE_TURN has no client-side continuation through Kiro; Kiro IDE ends the turn on it.
     const reasons = { stop: 'end_turn', end_turn: 'end_turn', pause_turn: 'end_turn', tool_use: 'tool_use', tool_calls: 'tool_use',
         max_tokens: 'max_tokens', max_output_tokens: 'max_tokens', length: 'max_tokens',
         model_context_window_exceeded: 'max_tokens', stop_sequence: 'stop_sequence',
-        content_filtered: 'refusal', refusal: 'refusal' };
+        content_filtered: 'refusal', refusal: 'refusal', reasoning_extraction: 'refusal' };
     return Object.hasOwn(reasons, normalized) ? reasons[normalized] : null;
+}
+
+/** Refusal metadata can accompany a stop reason or describe the stop by itself. */
+export function getKiroMetadataStopReason(metadata) {
+    const details = metadata.stopDetails ?? metadata.stop_details;
+    if (details?.type === 'refusal' || (details?.refusal && typeof details.refusal === 'object' && !Array.isArray(details.refusal))) {
+        return 'refusal';
+    }
+    return normalizeKiroStopReason(metadata.stopReason ?? metadata.stop_reason);
 }

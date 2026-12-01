@@ -382,11 +382,12 @@ export class ClaudeConverter extends BaseConverter {
                         role: "assistant",
                         content: "",
                     },
-                    finish_reason: "stop",
+                    finish_reason: claudeResponse?.stop_reason === 'refusal' ? 'content_filter' : 'stop',
                 }],
                 usage: {
                     prompt_tokens: inputTokens,
                     completion_tokens: outputTokens,
+                    ...getClaudeCreditUsage(claudeResponse?.usage),
                     total_tokens: inputTokens + outputTokens,
                     cached_tokens: cachedTokens,
                     prompt_tokens_details: {

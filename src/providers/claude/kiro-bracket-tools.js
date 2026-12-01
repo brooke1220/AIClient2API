@@ -167,11 +167,11 @@ export class KiroBracketToolParser {
         return onPart ? [] : events;
     }
 
-    finish() {
+    finish({ discardIncompleteTool = false } = {}) {
         const events = [];
         if (this.candidate) {
-            if (this.candidate.name) throw kiroIntegrityError('incomplete legacy tool call');
-            this.emitText(events, this.candidate.parts.join(''));
+            if (!this.candidate.name) this.emitText(events, this.candidate.parts.join(''));
+            else if (!discardIncompleteTool) throw kiroIntegrityError('incomplete legacy tool call');
             this.candidate = null;
         }
         this.emitText(events, this.pending);

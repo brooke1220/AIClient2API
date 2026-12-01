@@ -56,6 +56,30 @@ function expectSuccessfulToolTurn(events, inputs) {
 }
 
 describe('opt-in incremental Kiro native tool arguments', () => {
+    test('refusal ends a streamed partial tool as an error without finalizing or replaying it', async () => {
+        const upstream = openStream(), backend = configured([]);
+        const { events, operation } = watching(backend, upstream);
+        try {
+            upstream.push(call('{"path":'));
+            await until(() => args(events).length === 1);
+            upstream.push(frame('invalidStateEvent', { reason: 'REASONING_EXTRACTION', message: 'Conversation cannot continue' }));
+            const error = await bounded(operation);
+            expect(error).toMatchObject({ code: 'KIRO_REFUSAL', message: 'Conversation cannot continue',
+                shouldSwitchCredential: false, skipErrorCount: true, kiroToolCallId: 'a' });
+            expect(events.some(event => event.type === 'content_block_stop' || event.type === 'message_stop')).toBe(false);
+            expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
+        } finally { upstream.destroy(); await operation; }
+    });
+
+    test('refusal discards a queued tool whose arguments have not been sent', async () => {
+        const backend = configured([call(''), text('partial answer'), frame('metadataEvent', { stopReason: 'REASONING_EXTRACTION' })]);
+        const events = await collect(backend.generateContentStream(model, toolBody(), eligible()));
+        expect(starts(events)).toEqual([]);
+        expect(events.filter(event => event.delta?.type === 'text_delta').map(event => event.delta.text).join('')).toBe('partial answer');
+        expect(events.at(-2)).toMatchObject({ type: 'message_delta', delta: { stop_reason: 'refusal' } });
+        expect(events.at(-1)).toEqual({ type: 'message_stop' });
+    });
+
     test('sends the first real fragment while upstream stays open, without waiting for stop or EOF', async () => {
         const upstream = openStream(), backend = configured([]);
         const { events, operation } = watching(backend, upstream);

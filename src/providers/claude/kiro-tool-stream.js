@@ -1,4 +1,5 @@
 import { kiroIntegrityError } from './kiro-event-stream.js';
+import { readKiroRefusalDetails } from './kiro-response-metadata.js';
 
 export function resolveKiroToolStreamMode(config, options = {}) {
     if (options.kiroOutputMode === 'unary' || options.kiroOutputMode === 'buffered'
@@ -88,9 +89,28 @@ export class KiroToolStream {
     }
 
     async *transform(source) {
+        let refused = false;
         try {
             for await (const event of source) {
-                if (['toolUse', 'toolUseInput', 'toolUseStop'].includes(event.type)) {
+                if (event.type === 'metadata' && event.stopReason === 'refusal') {
+                    const openCall = this.queue[0]?.call;
+                    if (openCall?.incrementalStarted) {
+                        // The client already has a partial argument block. Close via
+                        // the terminal error path so it cannot look like a valid call.
+                        const details = readKiroRefusalDetails(event.data);
+                        const error = new Error(details.explanation || 'The upstream model declined to answer this request.');
+                        Object.assign(error, { status: 400, code: 'KIRO_REFUSAL', responseFailureCode: 'KIRO_REFUSAL',
+                            skipErrorCount: true, shouldSwitchCredential: false, kiroToolCallId: openCall.id });
+                        throw error;
+                    }
+                    refused = true;
+                    while (this.queue.length) {
+                        const { event: queuedEvent } = this.queue[0];
+                        this.shift();
+                        if (queuedEvent) yield queuedEvent;
+                    }
+                    yield event;
+                } else if (['toolUse', 'toolUseInput', 'toolUseStop'].includes(event.type)) {
                     const tool = event.type === 'toolUse' ? event.toolUse
                         : { toolUseId: event.toolUseId, input: event.input, stop: event.stop };
                     if (tool.name === this.placeholderName || this.ignoredIds.has(tool.toolUseId)) {
@@ -123,6 +143,7 @@ export class KiroToolStream {
                 } else yield event;
                 yield* this.drain();
             }
+            if (refused) return;
             this.assembler.finishUpdates();
             yield* this.drain();
             if (this.queue.length) throw kiroIntegrityError('unfinished tool stream queue');

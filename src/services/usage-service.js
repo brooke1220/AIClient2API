@@ -7,6 +7,7 @@ import { getProviderPoolManager } from './service-manager.js';
 import { serviceInstances } from '../providers/adapter.js';
 import { MODEL_PROVIDER } from '../utils/common.js';
 import { getProviderModels } from '../providers/provider-models.js';
+import { expandAntigravityClientModels, resolveAntigravityUpstreamModel } from '../providers/gemini/antigravity-core.js';
 
 /**
  * 用量查询服务类
@@ -18,6 +19,7 @@ export class UsageService {
             [MODEL_PROVIDER.GEMINI_CLI]: this.getGeminiUsage.bind(this),
             [MODEL_PROVIDER.ANTIGRAVITY]: this.getAntigravityUsage.bind(this),
             [MODEL_PROVIDER.CODEX_API]: this.getCodexUsage.bind(this),
+            [MODEL_PROVIDER.GITHUB_COPILOT]: this._getRawUsageFromAdapter.bind(this, MODEL_PROVIDER.GITHUB_COPILOT),
             [MODEL_PROVIDER.GROK_WEB]: this.getGrokUsage.bind(this),
             [MODEL_PROVIDER.GROK_CLI]: this.getGrokCliUsage.bind(this),
         };
@@ -28,6 +30,7 @@ export class UsageService {
             [MODEL_PROVIDER.GEMINI_CLI]: formatGeminiUsage,
             [MODEL_PROVIDER.ANTIGRAVITY]: formatAntigravityUsage,
             [MODEL_PROVIDER.CODEX_API]: formatCodexUsage,
+            [MODEL_PROVIDER.GITHUB_COPILOT]: formatCopilotUsage,
             [MODEL_PROVIDER.GROK_WEB]: formatGrokUsage,
             [MODEL_PROVIDER.GROK_CLI]: formatGrokCliUsage,
         };
@@ -274,8 +277,22 @@ function getPlanClass(plan) {
 export function formatKiroUsage(usageData) {
     if (!usageData) return null;
 
-    // 兼容多种命名格式 (usageBreakdownList 是 API 原生, usageBreakdown 是某些版本的处理结果)
-    const breakdownList = usageData.usageBreakdownList || usageData.usageBreakdown || [];
+    // 兼容多种命名格式 (usageBreakdownList 是 API 原生, usageBreakdown 可能是单个对象或数组, limits 是 UsageLimitList)
+    let breakdownList = [];
+    if (Array.isArray(usageData.usageBreakdownList)) {
+        breakdownList = usageData.usageBreakdownList;
+    } else if (Array.isArray(usageData.usageBreakdown)) {
+        breakdownList = usageData.usageBreakdown;
+    } else if (usageData.usageBreakdown && typeof usageData.usageBreakdown === 'object') {
+        breakdownList = [usageData.usageBreakdown];
+    } else if (Array.isArray(usageData.limits)) {
+        breakdownList = usageData.limits.map(lim => ({
+            type: lim.type,
+            currentUsage: lim.currentUsage,
+            usageLimit: lim.totalUsageLimit ?? lim.usageLimit,
+            percentUsed: lim.percentUsed
+        }));
+    }
     const items = [];
     const now = Date.now();
     const THREE_MONTHS_MS = 90 * 24 * 60 * 60 * 1000; // 约3个月
@@ -290,14 +307,16 @@ export function formatKiroUsage(usageData) {
     
     breakdownList.forEach(breakdown => {
         // 1. 基本资源信息
+        const resourceId = breakdown.resourceType || breakdown.type || 'AGENTIC_REQUEST';
+        const resourceLabel = breakdown.displayName || breakdown.type || breakdown.resourceType || 'Agentic Request';
         if (isWithinWindow(breakdown.nextDateReset)) {
-            const used = breakdown.currentUsageWithPrecision ?? breakdown.currentUsage;
-            const limit = breakdown.usageLimitWithPrecision ?? breakdown.usageLimit;
-            const percent = limit > 0 ? (used / limit) * 100 : 0;
+            const used = breakdown.currentUsageWithPrecision ?? breakdown.currentUsage ?? 0;
+            const limit = breakdown.usageLimitWithPrecision ?? breakdown.usageLimit ?? breakdown.totalUsageLimit ?? 0;
+            const percent = limit > 0 ? (used / limit) * 100 : (Number(breakdown.percentUsed) || 0);
             
             items.push({
-                id: breakdown.resourceType,
-                label: breakdown.displayName,
+                id: resourceId,
+                label: resourceLabel,
                 used,
                 limit,
                 percent,
@@ -342,7 +361,7 @@ export function formatKiroUsage(usageData) {
                 const isExpired = ft.freeTrialStatus === 'EXPIRED';
                 
                 items.push({
-                    id: `freetrial_${breakdown.resourceType}`,
+                    id: `freetrial_${resourceId}`,
                     label: `Free Trial${isExpired ? ' (Expired)' : ''}`,
                     used: ftUsed,
                     limit: ftLimit,
@@ -364,6 +383,7 @@ export function formatKiroUsage(usageData) {
 
     // 兼容多种用户信息和计划信息的路径
     let plan = usageData.subscriptionInfo?.subscriptionTitle || 
+               usageData.subscriptionInfo?.subscriptionTier ||
                usageData.subscription?.title || 
                'FREE';
                
@@ -462,32 +482,37 @@ export function formatAntigravityUsage(usageData) {
 
     // 检查是否为原始 API 响应 (包含 models 对象且内部有 quotaInfo)
     if (usageData.models && typeof usageData.models === 'object' && !usageData.summary) {
-        const supportedModels = getProviderModels(MODEL_PROVIDER.ANTIGRAVITY);
         const items = [];
+        const quotaModels = new Map();
         let totalPercent = 0;
         let maxResetAt = null;
-        
+
         for (const [modelId, modelData] of Object.entries(usageData.models)) {
-            // 只处理包含配额信息且在支持列表中的模型
-            // 对 Claude 模型添加别名显示 (保持与原逻辑一致)
-            const aliasName = modelId.startsWith('claude-') ? `gemini-${modelId}` : modelId;
-            
-            // 过滤：要么在 ANTIGRAVITY_MODELS 列表中，要么是以 claude- 开头（会被映射为 gemini-claude-*）
-            if (!supportedModels.includes(aliasName) && !modelId.startsWith('claude-')) continue;
-            
-            if (modelData && modelData.quotaInfo) {
-                const qInfo = modelData.quotaInfo;
-                const remaining = typeof qInfo.remainingFraction === 'number' ? qInfo.remainingFraction : (qInfo.remaining || 0);
-                const percent = (1 - remaining) * 100;
-                
-                totalPercent += percent;
-                if (!maxResetAt || qInfo.resetTime > maxResetAt) {
-                    maxResetAt = qInfo.resetTime;
-                }
-                
+            if (!modelData?.quotaInfo) continue;
+
+            const upstreamModel = resolveAntigravityUpstreamModel(modelId);
+            const clientModels = expandAntigravityClientModels(upstreamModel, { includeUnlisted: true });
+            if (clientModels.length === 0) continue;
+
+            // 同一上游可能同时返回原名和别名；优先采用上游原名的额度，避免重复统计。
+            if (!quotaModels.has(upstreamModel) || modelId === upstreamModel || modelId === `models/${upstreamModel}`) {
+                quotaModels.set(upstreamModel, { clientModels, quotaInfo: modelData.quotaInfo });
+            }
+        }
+
+        for (const { clientModels, quotaInfo: qInfo } of quotaModels.values()) {
+            const remaining = typeof qInfo.remainingFraction === 'number' ? qInfo.remainingFraction : (qInfo.remaining || 0);
+            const percent = (1 - remaining) * 100;
+
+            totalPercent += percent;
+            if (!maxResetAt || qInfo.resetTime > maxResetAt) {
+                maxResetAt = qInfo.resetTime;
+            }
+
+            for (const modelId of clientModels) {
                 items.push({
-                    id: aliasName,
-                    label: aliasName,
+                    id: modelId,
+                    label: modelId,
                     used: percent,
                     limit: 100,
                     percent,
@@ -501,8 +526,8 @@ export function formatAntigravityUsage(usageData) {
         // 按名称排序
         items.sort((a, b) => a.id.localeCompare(b.id));
 
-        // 计算平均使用率作为概要
-        const avgUsedPercent = items.length > 0 ? totalPercent / items.length : 0;
+        // 每个上游额度只统计一次，不因客户端别名数量不同而改变平均使用率。
+        const avgUsedPercent = quotaModels.size > 0 ? totalPercent / quotaModels.size : 0;
         const plan = parseTierId(usageData.tierId);
 
         return {
@@ -670,6 +695,35 @@ export function formatGrokCliUsage(usageData) {
         items,
         raw: usageData
     };
+}
+
+export function formatCopilotUsage(quota) {
+    const { available, quotaType, isUnlimited, usedRequests, entitlementRequests, usedPercentage, resetDate } = quota;
+    if (!available) return { summary: { quotaState: 'unavailable' }, items: [], raw: quota };
+
+    const resetAt = formatTimestamp(resetDate);
+    const hasCounts = Number.isFinite(usedRequests) && usedRequests >= 0 &&
+        Number.isFinite(entitlementRequests) && entitlementRequests > 0;
+    const ratio = Number.isFinite(usedPercentage) ? usedPercentage :
+        hasCounts ? usedRequests / entitlementRequests * 100 : null;
+    const percent = !isUnlimited && Number.isFinite(ratio) ? Math.min(100, Math.max(0, ratio)) : null;
+    const summary = {
+        quotaState: isUnlimited ? 'unlimited' : percent === null ? 'unavailable' : 'metered',
+        quotaType,
+        usedPercent: percent,
+        status: percent === null ? 'normal' : getStatus(percent),
+        unit: 'percent',
+        resetAt
+    };
+    const items = percent === null ? [] : [{
+        id: quotaType,
+        percent,
+        used: usedRequests,
+        limit: entitlementRequests,
+        unit: hasCounts ? 'requests' : 'percent',
+        status: summary.status
+    }];
+    return { summary, items, raw: quota };
 }
 
 /**

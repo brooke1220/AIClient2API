@@ -2,7 +2,7 @@ import { Readable } from 'node:stream';
 import { jest } from '@jest/globals';
 jest.mock('open', () => ({ __esModule: true, default: jest.fn() }));
 jest.mock('../src/utils/logger.js', () => ({ __esModule: true, default: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } }));
-import { collect, frame, model, request, service, text, response } from './helpers/kiro-safety-fixtures.js';
+import { bounded, collect, frame, model, openStream, request, service, text, response, tool } from './helpers/kiro-safety-fixtures.js';
 import { ClaudeConverter } from '../src/converters/strategies/ClaudeConverter.js';
 import { getRateLimitCooldownRecoveryTime, handleError } from '../src/utils/common.js';
 
@@ -52,12 +52,84 @@ describe('Kiro native protocol metadata', () => {
             prompt_tokens_details: { cached_tokens: 300 } });
     });
 
-    test.each([{ prefix: [] }, { prefix: [frame('reasoningContentEvent', { text: 'reason', signature: 'sig' })] }])('content filtering yields a refusal without retrying', async ({ prefix }) => {
-        const result = await service([...prefix, metadata({ stopReason: 'CONTENT_FILTERED',
-            stopDetails: { refusal: { category: 'policy', explanation: 'Cannot answer' } } })]).generateContent(model, request());
-        expect(result.stop_reason).toBe('refusal');
-        expect(result.content.at(-1)).toEqual({ type: 'text', text: 'policy: Cannot answer' });
-        expect(new ClaudeConverter().convertResponse(result, 'openai').choices[0].finish_reason).toBe('content_filter');
+    test.each(['generateContentStream', 'generateContentStreamBuffered', 'generateContent'])('%s surfaces one refusal without synthesizing assistant text', async method => {
+        const details = { type: 'refusal', category: 'policy', explanation: 'Cannot answer' };
+        const backend = service([metadata({ stopReason: 'CONTENT_FILTERED', stopDetails: { refusal: details } })]);
+        const output = backend[method](model, request());
+        const converter = new ClaudeConverter();
+        if (method === 'generateContent') {
+            const result = await output;
+            expect(result).toMatchObject({ content: [], stop_reason: 'refusal', stop_sequence: null, stop_details: details });
+            expect(converter.convertResponse(result, 'openai').choices[0].finish_reason).toBe('content_filter');
+            expect(converter.convertResponse(result, 'openaiResponses').incomplete_details).toEqual({ reason: 'content_filter' });
+        } else {
+            const events = await collect(output);
+            expect(events.map(event => event.type)).toEqual(['message_start', 'message_delta', 'message_stop']);
+            expect(events[1].delta).toEqual({ stop_reason: 'refusal', stop_sequence: null, stop_details: details });
+            const finishes = events.map(event => converter.convertStreamChunk(event, 'openai', model, method)?.choices[0]?.finish_reason).filter(Boolean);
+            expect(finishes).toEqual(['content_filter']);
+        }
+        expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+        ['metadata stop reason', metadata({ stopReason: 'REASONING_EXTRACTION' }), null],
+        ['invalid-state event', frame('invalidStateEvent', { reason: 'REASONING_EXTRACTION', message: 'Conversation cannot continue' }), 'Conversation cannot continue'],
+        ['structured stop details', metadata({ stopReason: 'UNRECOGNIZED_REASON', stopDetails: { refusal: { category: 'reasoning_extraction' } } }), null]
+    ])('keeps reasoning extraction from %s terminal even with later metadata', async (_, refusal, explanation) => {
+        const backend = service([refusal, refusal, metadata({ stopReason: 'end_turn', stopSequence: 'unexpected', tokenUsage: native }), text('late text')],
+            { KIRO_REQUIRE_STOP_REASON: true });
+        expect(await backend.generateContent(model, request())).toMatchObject({ content: [], stop_reason: 'refusal',
+            stop_sequence: null, stop_details: { type: 'refusal', category: 'reasoning_extraction', explanation }, usage });
+        expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
+    });
+
+    test('a transport reset after explicit refusal metadata does not replay the request', async () => {
+        const backend = service();
+        const upstream = Readable.from((async function* () {
+            yield metadata({ stopReason: 'REASONING_EXTRACTION' });
+            throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+        })());
+        backend._requestWithBuilderEndpointRouting.mockResolvedValue({ data: upstream });
+        await expect(backend.generateContent(model, request())).resolves.toMatchObject({ stop_reason: 'refusal' });
+        expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
+    });
+
+    test('a refusal clears the first-event deadline while trailing usage arrives', async () => {
+        const backend = service([], { KIRO_FIRST_EVENT_TIMEOUT_MS: 15 });
+        const upstream = openStream();
+        upstream.push(metadata({ stopReason: 'REASONING_EXTRACTION' }));
+        backend._requestWithBuilderEndpointRouting.mockResolvedValue({ data: upstream });
+        const events = backend.streamApiReal('', model, request());
+        try {
+            await expect(events.next()).resolves.toMatchObject({ value: { type: 'metadata', stopReason: 'refusal' } });
+            const tail = collect(events);
+            await new Promise(resolve => setTimeout(resolve, 30));
+            upstream.push(metadata({ tokenUsage: native }));
+            upstream.push(null);
+            await expect(bounded(tail)).resolves.toEqual([{ type: 'metadata', data: { tokenUsage: native }, stopReason: null }]);
+        } finally {
+            upstream.destroy();
+            await events.return();
+        }
+    });
+
+    test('a refusal keeps preceding signed thinking and visible text without appending another message', async () => {
+        const backend = service([frame('reasoningContentEvent', { text: 'reason', signature: 'sig' }), text('partial answer'),
+            metadata({ stop_reason: 'refusal', stop_details: { type: 'refusal', explanation: 'Cannot finish' } })]);
+        const result = await backend.generateContent(model, request());
+        expect(result.content).toEqual([{ type: 'thinking', thinking: 'reason', signature: 'sig' }, { type: 'text', text: 'partial answer' }]);
+        expect(result.stop_details).toEqual({ type: 'refusal', category: null, explanation: 'Cannot finish' });
+    });
+
+    test.each([
+        tool({ toolUseId: 't', name: 'read', input: '{"path":' }),
+        text('[Called read with args: {"path":')
+    ])('a refusal discards unfinished tool arguments before returning a validated response', async pending => {
+        const backend = service([pending, metadata({ stopReason: 'REASONING_EXTRACTION' })]);
+        const body = { ...request(), tools: [{ name: 'read', input_schema: { type: 'object' } }] };
+        expect(await backend.generateContent(model, body)).toMatchObject({ content: [], stop_reason: 'refusal' });
+        expect(backend._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
     });
 
     test('metering is a separate credit snapshot, accepts zero, and does not sum repeated totals', async () => {

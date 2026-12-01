@@ -1,5 +1,5 @@
 import { KiroModelCache, kiroModelCapabilityScope } from './kiro-model-cache.js';
-import { readKiroTokenUsage, readKiroMetering, kiroRefusalText } from './kiro-response-metadata.js';
+import { readKiroTokenUsage, readKiroMetering, readKiroRefusalDetails, isKiroReasoningExtraction } from './kiro-response-metadata.js';
 import { applyKiroErrorPolicy, kiroErrorReason, kiroThrottleLogDetail } from './kiro-error-policy.js';
 import { normalizeKiroImages } from './kiro-images.js';
 import { createKiroSessionContext } from './kiro-session.js';
@@ -9,7 +9,7 @@ import { appendKiroPromptAdditions, getKiroIdentityPrompt, prepareKiroToolDescri
 import { KiroTruncationRecovery } from './kiro-truncation-recovery.js';
 import { convertKiroUserContent, getKiroHistoryImageMessageWindow, getKiroImagePayloadStats } from './kiro-message-content.js';
 import { buildKiroInferenceConfig, guardKiroPayload, inlineOrphanToolResults, validateKiroGenerationRequest } from './kiro-request-guards.js';
-import { decodeKiroFrames, kiroIntegrityError, normalizeKiroStopReason } from './kiro-event-stream.js';
+import { decodeKiroFrames, getKiroMetadataStopReason, kiroIntegrityError } from './kiro-event-stream.js';
 import { KiroFrameBuffer } from './kiro-frame-buffer.js';
 import { KiroToolAssembler } from './kiro-tool-assembler.js';
 import { KiroToolStream, resolveKiroToolStreamMode } from './kiro-tool-stream.js';
@@ -47,7 +47,9 @@ import { getProviderPoolManager } from '../../services/service-manager.js';
 import { getKiroRefreshAheadMs, kiroRefreshError, waitForKiroRefresh } from '../kiro-credential-refresh.js';
 import { buildKiroAdditionalModelRequestFields, resolveKiroRequestedEffort } from './kiro-effort.js';
 import {
+    extractRegionFromKiroProfileArn,
     resolveKiroRequestProfileArn,
+    resolveKiroTokenTypeHeader,
     shouldDiscoverKiroProfile,
     shouldRouteBuilderToCodeWhisperer
 } from './kiro-profile.js';
@@ -63,25 +65,40 @@ const KIRO_THINKING = {
     EFFORT_TAG: '<thinking_effort>',
 };
 
+const KIRO_VERSION = '3.5.0';
+
 const KIRO_CONSTANTS = {
     REFRESH_URL: 'https://prod.{{region}}.auth.desktop.kiro.dev/refreshToken',
     REFRESH_IDC_URL: 'https://oidc.{{region}}.amazonaws.com/token',
-    BASE_URL: 'https://q.{{region}}.amazonaws.com/generateAssistantResponse',
-    BASE_RUNTIME_URL: 'https://q.{{region}}.amazonaws.com/generateAssistantResponse',
-    CODEWHISPERER_BASE_URL: 'https://codewhisperer.{{region}}.amazonaws.com/generateAssistantResponse',
-    // 路径大小写敏感，小写会返回 UnknownOperationException
+    BASE_URL: 'https://q.{{region}}.amazonaws.com/',
+    BASE_RUNTIME_URL: 'https://q.{{region}}.amazonaws.com/',
+    CONTROL_PLANE_BASE_URL: 'https://management.{{region}}.kiro.dev/',
+    CODEWHISPERER_BASE_URL: 'https://codewhisperer.{{region}}.amazonaws.com/',
+    // 兼容旧路径回退
     LIST_PROFILES_URL: 'https://codewhisperer.{{region}}.amazonaws.com/ListAvailableProfiles',
     DEFAULT_MODEL_NAME: 'claude-sonnet-4-5',
     AXIOS_TIMEOUT: 120000, // 2 minutes timeout for normal requests
     TOKEN_REFRESH_TIMEOUT: 15000, // 15 seconds timeout for token refresh (shorter to avoid blocking)
     LIST_PROFILES_TIMEOUT: 10000, // 凭证装载期同步 await，不能久等
-    USER_AGENT: 'KiroIDE',
-    KIRO_VERSION: '0.11.63', //升级到新版本会导致aws用不了，需要找新接口
+    KIRO_VERSION,
+    USER_AGENT: `aws-sdk-rust/1.6.0 ua/2.1 api/codewhispererruntime/0.1.19636 os/linux lang/rust/1.94.1 md/appVersion-${KIRO_VERSION} app/KiroCLI`,
+    X_AMZ_USER_AGENT: 'aws-sdk-rust/1.6.0 ua/2.1 api/codewhispererruntime/0.1.19636 os/linux lang/rust/1.94.1 m/F app/KiroCLI',
+    CONTROL_PLANE_USER_AGENT: `aws-sdk-rust/1.6.0 ua/2.1 api/kirocontrolplanebearer/0.1.0 os/linux lang/rust/1.94.1 md/appVersion-${KIRO_VERSION} app/KiroCLI`,
+    CONTROL_PLANE_X_AMZ_USER_AGENT: 'aws-sdk-rust/1.6.0 ua/2.1 api/kirocontrolplanebearer/0.1.0 os/linux lang/rust/1.94.1 m/F app/KiroCLI',
     CONTENT_TYPE_JSON: 'application/json',
+    CONTENT_TYPE_AMZ_JSON: 'application/x-amz-json-1.0',
     ACCEPT_JSON: 'application/json',
+    ACCEPT_ANY: '*/*',
+    ACCEPT_EVENT_STREAM: 'application/vnd.amazon.eventstream',
+    TARGET_GENERATE_ASSISTANT_RESPONSE: 'AmazonCodeWhispererStreamingService.GenerateAssistantResponse',
+    TARGET_GET_PROFILE: 'AmazonCodeWhispererService.GetProfile',
+    TARGET_LIST_AVAILABLE_PROFILES: 'AmazonCodeWhispererService.ListAvailableProfiles',
+    TARGET_GET_USAGE_LIMITS: 'AmazonCodeWhispererService.GetUsageLimits',
+    TARGET_LIST_AVAILABLE_MODELS: 'KiroControlPlaneBearerService.ListAvailableModels',
     AUTH_METHOD_SOCIAL: 'social',
     CHAT_TRIGGER_TYPE_MANUAL: 'MANUAL',
-    ORIGIN_AI_EDITOR: 'AI_EDITOR',
+    ORIGIN_AI_EDITOR: 'KIRO_CLI',
+    ORIGIN_KIRO_CLI: 'KIRO_CLI',
     TOTAL_CONTEXT_TOKENS: 200000, // Claude Sonnet 4.5 actual context is 200K
 };
 
@@ -331,38 +348,6 @@ const KIRO_AUTH_TOKEN_FILE = "kiro-auth-token.json";
  * Kiro API Service - Node.js implementation based on the Python ki2api
  * Provides OpenAI-compatible API for Claude Sonnet 4 via Kiro/CodeWhisperer
  */
-
-/**
- * 根据当前配置生成唯一的机器码（Machine ID）
- * 确保每个配置对应一个唯一且不变的 ID
- * @param {Object} credentials - 当前凭证信息
- * @returns {string} SHA256 格式的机器码
- */
-function generateMachineIdFromConfig(credentials) {
-    // 优先级：节点UUID > profileArn > clientId > fallback
-    const uniqueKey = credentials.uuid || credentials.profileArn || credentials.clientId || "KIRO_DEFAULT_MACHINE";
-    return crypto.createHash('sha256').update(uniqueKey).digest('hex');
-}
-
-/**
- * 实时获取系统配置信息，用于生成 User-Agent
- * @returns {Object} 包含 osName, nodeVersion 等信息
- */
-function getSystemRuntimeInfo() {
-    const osPlatform = os.platform();
-    const osRelease = os.release();
-    const nodeVersion = process.version.replace('v', '');
-    
-    let osName = osPlatform;
-    if (osPlatform === 'win32') osName = `windows#${osRelease}`;
-    else if (osPlatform === 'darwin') osName = `macos#${osRelease}`;
-    else osName = `${osPlatform}#${osRelease}`;
-
-    return {
-        osName,
-        nodeVersion
-    };
-}
 
 // Helper functions for tool calls and JSON parsing
 
@@ -755,15 +740,6 @@ export class KiroApiService {
         // 注意：V2 读写分离架构下，初始化不再执行同步认证/刷新逻辑
         // 仅执行基础的凭证加载
         await this.loadCredentials();
-        
-        // 根据当前加载的凭证生成唯一的 Machine ID
-        const machineId = generateMachineIdFromConfig({
-            uuid: this.uuid,
-            profileArn: this.profileArn,
-            clientId: this.clientId
-        });
-        const kiroVersion = KIRO_CONSTANTS.KIRO_VERSION;
-        const { osName, nodeVersion } = getSystemRuntimeInfo();
 
         const axiosConfig = {
             timeout: KIRO_CONSTANTS.AXIOS_TIMEOUT,
@@ -772,13 +748,14 @@ export class KiroApiService {
             httpAgent: http.globalAgent,
             httpsAgent: KIRO_HTTPS_AGENT,
             headers: {
-                'Content-Type': KIRO_CONSTANTS.CONTENT_TYPE_JSON,
-                'Accept': KIRO_CONSTANTS.ACCEPT_JSON,
+                'Content-Type': KIRO_CONSTANTS.CONTENT_TYPE_AMZ_JSON,
+                'Accept': KIRO_CONSTANTS.ACCEPT_ANY,
                 'amz-sdk-invocation-id': uuidv4(),
                 'amz-sdk-request': 'attempt=1; max=3',
-                'x-amz-target': 'AmazonCodeWhispererStreamingService.GenerateAssistantResponse',
-                'x-amz-user-agent': 'aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.17593 os/linux lang/rust/1.92.0 m/F app/AmazonQ-For-CLI',
-                'user-agent': 'aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.17593 os/linux lang/rust/1.92.0 md/appVersion-2.10.0 app/AmazonQ-For-CLI',
+                'x-amzn-codewhisperer-optout': 'false',
+                'x-amz-target': KIRO_CONSTANTS.TARGET_GENERATE_ASSISTANT_RESPONSE,
+                'x-amz-user-agent': KIRO_CONSTANTS.X_AMZ_USER_AGENT,
+                'user-agent': KIRO_CONSTANTS.USER_AGENT
             },
         };
         
@@ -792,6 +769,81 @@ export class KiroApiService {
 
     _applySidecar(axiosConfig) {
         return configureTLSSidecar(axiosConfig, this.config, this.config.MODEL_PROVIDER || MODEL_PROVIDER.KIRO_API);
+    }
+
+    _isApiKeyAuth(token = this.accessToken) {
+        return !!(token && (token.startsWith('ksk_') || (this.apiKey && token === this.apiKey)));
+    }
+
+    _buildCommonAmzHeaders({
+        target,
+        token = this.accessToken,
+        accept = KIRO_CONSTANTS.ACCEPT_ANY,
+        attempt = 1,
+        maxAttempts = 3,
+        isControlPlane = false,
+        agentMode = null,
+        profileArn = null
+    } = {}) {
+        const headers = {
+            'Content-Type': KIRO_CONSTANTS.CONTENT_TYPE_AMZ_JSON,
+            'Accept': accept,
+            'Authorization': `Bearer ${token}`,
+            'amz-sdk-invocation-id': uuidv4(),
+            'amz-sdk-request': `attempt=${attempt}; max=${maxAttempts}`,
+            'x-amzn-codewhisperer-optout': 'false',
+            'x-amz-user-agent': isControlPlane ? KIRO_CONSTANTS.CONTROL_PLANE_X_AMZ_USER_AGENT : KIRO_CONSTANTS.X_AMZ_USER_AGENT,
+            'user-agent': isControlPlane ? KIRO_CONSTANTS.CONTROL_PLANE_USER_AGENT : KIRO_CONSTANTS.USER_AGENT
+        };
+        if (target) {
+            headers['x-amz-target'] = target;
+        }
+        const tokenType = resolveKiroTokenTypeHeader({
+            accessToken: token,
+            apiKey: this.apiKey,
+            authMethod: this.authMethod,
+            identityProvider: this.identityProvider
+        });
+        if (tokenType) {
+            headers['tokentype'] = tokenType;
+        }
+        if (agentMode) {
+            headers['x-amzn-kiro-agent-mode'] = agentMode;
+        }
+        if (typeof profileArn === 'string' && profileArn.trim() !== '') {
+            headers['x-amzn-kiro-profile-arn'] = profileArn;
+        }
+        return headers;
+    }
+
+    _updateEndpointsForRegion() {
+        const arnRegion = extractRegionFromKiroProfileArn(this.profileArn);
+        if (arnRegion && arnRegion !== this.region) {
+            logger.info(`[Kiro Auth] Updating region from profileArn: ${this.region} -> ${arnRegion}`);
+            this.region = arnRegion;
+        }
+        if (!this.region) {
+            this.region = this.idcRegion || 'us-east-1';
+        }
+        if (!this.idcRegion) {
+            this.idcRegion = this.region;
+        }
+
+        const hasIdcClientCredentials = !!(this.clientId && this.clientSecret);
+        const isSocialAuth = this.authMethod === KIRO_CONSTANTS.AUTH_METHOD_SOCIAL ||
+            (!this.authMethod && !hasIdcClientCredentials && !this._isApiKeyAuth());
+
+        let defaultBaseUrl = KIRO_CONSTANTS.BASE_URL;
+        if (isSocialAuth) {
+            defaultBaseUrl = KIRO_CONSTANTS.BASE_RUNTIME_URL;
+        }
+
+        this.refreshUrl = (this.config.KIRO_REFRESH_URL || KIRO_CONSTANTS.REFRESH_URL).replace("{{region}}", this.region);
+        this.refreshIDCUrl = (this.config.KIRO_REFRESH_IDC_URL || KIRO_CONSTANTS.REFRESH_IDC_URL).replace("{{region}}", this.idcRegion);
+        this.baseUrl = (this.config.KIRO_BASE_URL || defaultBaseUrl).replace("{{region}}", this.region);
+        this.controlPlaneUrl = (this.config.KIRO_CONTROL_PLANE_URL || KIRO_CONSTANTS.CONTROL_PLANE_BASE_URL).replace("{{region}}", this.region);
+        this.codewhispererBaseUrl = KIRO_CONSTANTS.CODEWHISPERER_BASE_URL.replace("{{region}}", this.region);
+        this.amazonQUrl = this.baseUrl;
     }
 
     /**
@@ -810,15 +862,15 @@ export class KiroApiService {
             logger.info('[Kiro] Routing profileless Builder ID request through CodeWhisperer.');
         }
 
-        const apiKey = this.accessToken?.startsWith('ksk_') || this.apiKey && this.accessToken === this.apiKey;
-        if (apiKey && (this.config.KIRO_API_KEY_RUNTIME_ENABLED === true || this.config.KIRO_API_KEY_BASE_URL)) {
+        if (this._isApiKeyAuth() && (this.config.KIRO_API_KEY_RUNTIME_ENABLED === true || this.config.KIRO_API_KEY_BASE_URL)) {
             routedData = { ...requestData, conversationState: { ...requestData.conversationState } };
             delete routedData.profileArn;
             routedData.conversationState.currentMessage = { ...routedData.conversationState.currentMessage,
                 userInputMessage: { ...routedData.conversationState.currentMessage?.userInputMessage, origin: 'CLI' } };
             routedConfig = { ...routedConfig, url: this.config.KIRO_API_KEY_BASE_URL || `https://runtime.${this.region || 'us-east-1'}.kiro.dev/`, data: routedData };
             routedConfig.headers['Content-Type'] = 'application/x-amz-json-1.0';
-            routedConfig.headers['TokenType'] = 'API_KEY';
+            delete routedConfig.headers.tokentype;
+            routedConfig.headers.TokenType = 'API_KEY';
             routedConfig.headers['x-amzn-codewhisperer-optout'] = 'false';
         }
 
@@ -958,6 +1010,7 @@ async loadCredentials() {
         applyCredential('clientSecret');
         applyCredential('clientIdHash');
         applyCredential('authMethod');
+        applyCredential('identityProvider');
         applyCredential('expiresAt');
         applyCredential('profileArn');
         applyCredential('region');
@@ -966,7 +1019,10 @@ async loadCredentials() {
             this.accessToken = this.apiKey || process.env.KIRO_API_KEY;
         }
 
-        if (!this.region) {
+        const arnRegion = extractRegionFromKiroProfileArn(this.profileArn);
+        if (arnRegion) {
+            this.region = arnRegion;
+        } else if (!this.region) {
             this.region = this.idcRegion || 'us-east-1';
             logger.warn(`[Kiro Auth] Region not found in credentials. Using idcRegion/default: ${this.region}`);
         }
@@ -978,21 +1034,14 @@ async loadCredentials() {
 
         const hasIdcClientCredentials = !!(this.clientId && this.clientSecret);
         const isSocialAuth = this.authMethod === KIRO_CONSTANTS.AUTH_METHOD_SOCIAL ||
-            (!this.authMethod && !hasIdcClientCredentials);
+            (!this.authMethod && !hasIdcClientCredentials && !this._isApiKeyAuth());
 
-        let defaultBaseUrl = KIRO_CONSTANTS.BASE_URL;
-        if (isSocialAuth) {
-            defaultBaseUrl = KIRO_CONSTANTS.BASE_RUNTIME_URL;
-        }
+        this._updateEndpointsForRegion();
 
-        this.refreshUrl = (this.config.KIRO_REFRESH_URL || KIRO_CONSTANTS.REFRESH_URL).replace("{{region}}", this.region);
-        this.refreshIDCUrl = (this.config.KIRO_REFRESH_IDC_URL || KIRO_CONSTANTS.REFRESH_IDC_URL).replace("{{region}}", this.idcRegion);
-        this.baseUrl = (this.config.KIRO_BASE_URL || defaultBaseUrl).replace("{{region}}", this.region);
-        this.codewhispererBaseUrl = KIRO_CONSTANTS.CODEWHISPERER_BASE_URL.replace("{{region}}", this.region);
-
-        // AWS OIDC 凭证在装载期尝试发现 profileArn；无法发现时，
+        // AWS OIDC / API Key 凭证在装载期尝试发现 profileArn；无法发现时，
         // profileless Builder ID 仍会路由到无需 profileArn 的端点。
         await this._ensureProfileArn(isSocialAuth);
+        this._updateEndpointsForRegion();
     } catch (error) {
         logger.warn(`[Kiro Auth] Error during credential loading: ${error.message}`);
     }
@@ -1019,12 +1068,15 @@ async _ensureProfileArn(isSocialAuth) {
     const discovered = await this._discoverProfileArn();
     if (discovered) {
         this.profileArn = discovered;
+        this._updateEndpointsForRegion();
         logger.info(`[Kiro Auth] profileArn discovered: ${discovered}`);
     }
 }
 
 /**
  * 查询当前 token 可用的 profile。该接口不需要 profileArn，可用于自举。
+ * 按照 decode 手册：优先调用 AmazonCodeWhispererService.GetProfile，
+ * 若未拿到有效 arn 则调用 AmazonCodeWhispererService.ListAvailableProfiles。
  * 失败返回 null 而不抛错：调用方在凭证装载路径上，抛错会阻塞初始化；包装异常还会
  * 丢掉 status，使上层按状态码分流的重试 / 切凭证失效。
  * @returns {Promise<string|null>}
@@ -1037,60 +1089,95 @@ async _discoverProfileArn() {
         return null;
     }
 
-    const url = KIRO_CONSTANTS.LIST_PROFILES_URL.replace('{{region}}', this.region);
-    const machineId = generateMachineIdFromConfig({
-        uuid: this.uuid,
-        profileArn: this.profileArn,
-        clientId: this.clientId
-    });
-    const { osName, nodeVersion } = getSystemRuntimeInfo();
-    const kiroVersion = KIRO_CONSTANTS.KIRO_VERSION;
+    const rpcUrl = this.baseUrl || KIRO_CONSTANTS.BASE_URL.replace('{{region}}', this.region);
 
-    const axiosConfig = {
-        method: 'post',
-        url,
-        data: { maxResults: 10 },
-        timeout: KIRO_CONSTANTS.LIST_PROFILES_TIMEOUT,
-        headers: {
-            'Content-Type': KIRO_CONSTANTS.CONTENT_TYPE_JSON,
-            'Accept': KIRO_CONSTANTS.ACCEPT_JSON,
-            'Authorization': `Bearer ${this.accessToken}`,
-            'amz-sdk-invocation-id': uuidv4(),
-            'amz-sdk-request': 'attempt=1; max=1',
-            'x-amz-user-agent': `aws-sdk-js/1.0.34 KiroIDE-${kiroVersion}-${machineId}`,
-            'user-agent': `aws-sdk-js/1.0.34 ua/2.1 os/${osName} lang/js md/nodejs#${nodeVersion} api/codewhisperer#1.0.34 m/E KiroIDE-${kiroVersion}-${machineId}`,
-        }
-    };
-    this._applySidecar(axiosConfig);
-
+    // 1. 优先尝试 GetProfile（CLI 启动实测首先调用 GetProfile {}）
     try {
-        const response = await axios.request(axiosConfig);
-        const profiles = response.data?.profiles;
-        if (!Array.isArray(profiles) || profiles.length === 0) {
-            logger.warn('[Kiro Auth] ListAvailableProfiles returned no profiles.');
-            return null;
+        const getProfileConfig = {
+            method: 'post',
+            url: rpcUrl,
+            data: {},
+            timeout: KIRO_CONSTANTS.LIST_PROFILES_TIMEOUT,
+            headers: this._buildCommonAmzHeaders({
+                target: KIRO_CONSTANTS.TARGET_GET_PROFILE,
+                maxAttempts: 1
+            })
+        };
+        this._applySidecar(getProfileConfig);
+        const profileResp = await axios.request(getProfileConfig);
+        const profileData = profileResp.data?.profile || profileResp.data;
+        if (profileData?.identityProvider) {
+            this.identityProvider = profileData.identityProvider;
         }
-
-        // 优先取与当前 region 匹配的，否则回退到第一个
-        const matched = profiles.find(p => p?.arn && typeof p.arn === 'string' && p.arn.includes(`:${this.region}:`));
-        const picked = matched || profiles.find(p => p?.arn);
-        if (!picked?.arn) {
-            logger.warn('[Kiro Auth] ListAvailableProfiles returned profiles without arn.');
-            return null;
+        if (typeof profileData?.arn === 'string' && profileData.arn.trim() !== '') {
+            return profileData.arn.trim();
         }
-
-        if (profiles.length > 1) {
-            const all = profiles.map(p => p?.arn).filter(Boolean).join(', ');
-            logger.info(`[Kiro Auth] ${profiles.length} profiles available [${all}], selected ${picked.profileName || picked.arn}.`);
-        }
-        return picked.arn;
-    } catch (error) {
-        // 静默降级，由上层的 403 处理接手。
-        const status = error.response?.status;
-        const detail = error.response?.data?.message || error.message;
-        logger.warn(`[Kiro Auth] profileArn discovery failed${status ? ` (HTTP ${status})` : ''}: ${detail}`);
-        return null;
+    } catch (getProfileError) {
+        logger.debug(`[Kiro Auth] GetProfile did not return profileArn (${getProfileError.response?.status || getProfileError.message}), falling back to ListAvailableProfiles.`);
     }
+
+    // 2. 调用 ListAvailableProfiles（先用标准 RPC target 到 q.{region}.amazonaws.com/，失败再回退旧路径）
+    const candidateConfigs = [
+        {
+            method: 'post',
+            url: rpcUrl,
+            data: { maxResults: 50 },
+            timeout: KIRO_CONSTANTS.LIST_PROFILES_TIMEOUT,
+            headers: this._buildCommonAmzHeaders({
+                target: KIRO_CONSTANTS.TARGET_LIST_AVAILABLE_PROFILES,
+                maxAttempts: 1
+            })
+        },
+        {
+            method: 'post',
+            url: KIRO_CONSTANTS.LIST_PROFILES_URL.replace('{{region}}', this.region),
+            data: { maxResults: 50 },
+            timeout: KIRO_CONSTANTS.LIST_PROFILES_TIMEOUT,
+            headers: this._buildCommonAmzHeaders({
+                target: KIRO_CONSTANTS.TARGET_LIST_AVAILABLE_PROFILES,
+                maxAttempts: 1
+            })
+        }
+    ];
+
+    let lastError = null;
+    for (const axiosConfig of candidateConfigs) {
+        this._applySidecar(axiosConfig);
+        try {
+            const response = await axios.request(axiosConfig);
+            const profiles = response.data?.profiles;
+            if (!Array.isArray(profiles) || profiles.length === 0) {
+                logger.warn('[Kiro Auth] ListAvailableProfiles returned no profiles.');
+                return null;
+            }
+
+            // 优先取与当前 region 匹配的，否则回退到第一个
+            const matched = profiles.find(p => p?.arn && typeof p.arn === 'string' && p.arn.includes(`:${this.region}:`));
+            const picked = matched || profiles.find(p => p?.arn);
+            if (!picked?.arn) {
+                logger.warn('[Kiro Auth] ListAvailableProfiles returned profiles without arn.');
+                return null;
+            }
+
+            if (picked.identityProvider) {
+                this.identityProvider = picked.identityProvider;
+            }
+
+            if (profiles.length > 1) {
+                const all = profiles.map(p => p?.arn).filter(Boolean).join(', ');
+                logger.info(`[Kiro Auth] ${profiles.length} profiles available [${all}], selected ${picked.profileName || picked.arn}.`);
+            }
+            return picked.arn;
+        } catch (error) {
+            lastError = error;
+        }
+    }
+
+    // 静默降级，由上层的 403 处理接手。
+    const status = lastError?.response?.status;
+    const detail = lastError?.response?.data?.message || lastError?.message;
+    logger.warn(`[Kiro Auth] profileArn discovery failed${status ? ` (HTTP ${status})` : ''}: ${detail}`);
+    return null;
 }
 
 async initializeAuth(forceRefresh = false, options = {}) {
@@ -1423,7 +1510,12 @@ async saveCredentialsToFile(filePath, newData) {
 
         const processedMessages = messages.map(message => ({
             ...message,
-            content: Array.isArray(message.content) ? [...message.content] : message.content
+            // Kiro history content is plain text. Only carry supported assistant blocks
+            // forward, so structured thinking never becomes visible prompt text.
+            content: Array.isArray(message.content)
+                ? message.content.filter(part => message.role !== 'assistant'
+                    || (part?.type !== 'thinking' && part?.type !== 'redacted_thinking'))
+                : message.content
         }));
 
         if (processedMessages.length === 0) {
@@ -1654,14 +1746,11 @@ async saveCredentialsToFile(filePath, newData) {
                     content: ''
                 };
                 let toolUses = [];
-                let thinkingText = '';
                 
                 if (Array.isArray(message.content)) {
                     for (const part of message.content) {
                         if (part.type === 'text') {
                             assistantResponseMessage.content += part.text;
-                        } else if (part.type === 'thinking') {
-                            thinkingText += (part.thinking ?? part.text ?? '');
                         } else if (part.type === 'tool_use') {
                             toolUses.push({
                                 input: this._sanitizeToolInput(part.input),
@@ -1672,12 +1761,6 @@ async saveCredentialsToFile(filePath, newData) {
                     }
                 } else {
                     assistantResponseMessage.content = this.getContentText(message);
-                }
-
-                if (thinkingText) {
-                    assistantResponseMessage.content = assistantResponseMessage.content
-                        ? `${KIRO_THINKING.START_TAG}${thinkingText}${KIRO_THINKING.END_TAG}\n\n${assistantResponseMessage.content}`
-                        : `${KIRO_THINKING.START_TAG}${thinkingText}${KIRO_THINKING.END_TAG}`;
                 }
 
                 // 只添加非空字段
@@ -1712,13 +1795,10 @@ async saveCredentialsToFile(filePath, newData) {
                 content: '',
                 toolUses: []
             };
-            let thinkingText = '';
             if (Array.isArray(currentMessage.content)) {
                 for (const part of currentMessage.content) {
                     if (part.type === 'text') {
                         assistantResponseMessage.content += part.text;
-                    } else if (part.type === 'thinking') {
-                        thinkingText += (part.thinking ?? part.text ?? '');
                     } else if (part.type === 'tool_use') {
                         assistantResponseMessage.toolUses.push({
                             input: this._sanitizeToolInput(part.input),
@@ -1729,11 +1809,6 @@ async saveCredentialsToFile(filePath, newData) {
                 }
             } else {
                 assistantResponseMessage.content = this.getContentText(currentMessage);
-            }
-            if (thinkingText) {
-                assistantResponseMessage.content = assistantResponseMessage.content
-                    ? `${KIRO_THINKING.START_TAG}${thinkingText}${KIRO_THINKING.END_TAG}\n\n${assistantResponseMessage.content}`
-                    : `${KIRO_THINKING.START_TAG}${thinkingText}${KIRO_THINKING.END_TAG}`;
             }
             if (assistantResponseMessage.toolUses.length === 0) {
                 delete assistantResponseMessage.toolUses;
@@ -1889,85 +1964,148 @@ async saveCredentialsToFile(filePath, newData) {
     }
 
     parseEventStreamChunk(rawData, toolNameMaps = null) {
-        const rawStr = Buffer.isBuffer(rawData) ? rawData.toString('utf8') : String(rawData);
+        const rawBuf = Buffer.isBuffer(rawData) ? rawData : Buffer.from(String(rawData || ''), 'utf8');
         let fullContent = '';
+        let reasoningContent = '';
+        let tokenUsage = null;
+        let contextUsagePercentage = null;
         const toolCalls = [];
         let currentToolCallDict = null;
         // 记录被忽略的占位工具调用 id（详见 KIRO_PLACEHOLDER_TOOL_NAME 说明）
         const ignoredToolUseIds = new Set();
-        // logger.info(`rawStr=${rawStr}`);
 
-        // 改进的 SSE 事件解析：匹配 :message-typeevent 后面的 JSON 数据
-        // 使用更精确的正则来匹配 SSE 格式的事件
-        const sseEventRegex = /:message-typeevent(\{[^]*?(?=:event-type|$))/g;
-        const legacyEventRegex = /event(\{.*?(?=event\{|$))/gs;
-        
-        // 首先尝试使用 SSE 格式解析
-        let matches = [...rawStr.matchAll(sseEventRegex)];
-        
-        // 如果 SSE 格式没有匹配到，回退到旧的格式
-        if (matches.length === 0) {
-            matches = [...rawStr.matchAll(legacyEventRegex)];
-        }
+        // 1. 优先尝试标准 AWS Event Stream 二进制帧解析（与 decode_eventstream.py 一致）
+        const { events: frameEvents } = this.parseAwsEventStreamBuffer(rawBuf);
+        if (frameEvents.length > 0) {
+            for (const event of frameEvents) {
+                if (event.type === 'content' && event.data) {
+                    fullContent += event.data;
+                } else if (event.type === 'reasoning' && event.data) {
+                    reasoningContent += event.data;
+                } else if (event.type === 'tokenUsage' && event.data) {
+                    tokenUsage = event.data;
+                } else if (event.type === 'contextUsage' && event.data?.contextUsagePercentage !== undefined) {
+                    contextUsagePercentage = event.data.contextUsagePercentage;
+                } else if (event.type === 'toolUse' && event.data) {
+                    const tc = event.data;
+                    if (tc.name === KIRO_PLACEHOLDER_TOOL_NAME || (tc.toolUseId && ignoredToolUseIds.has(tc.toolUseId))) {
+                        if (tc.toolUseId && !ignoredToolUseIds.has(tc.toolUseId)) {
+                            logger.warn(`[Kiro] Model attempted to call placeholder tool '${KIRO_PLACEHOLDER_TOOL_NAME}'; dropping it (no real tools were available for this request).`);
+                            ignoredToolUseIds.add(tc.toolUseId);
+                        }
+                        continue;
+                    }
+                    if (currentToolCallDict && currentToolCallDict.id !== tc.toolUseId) {
+                        toolCalls.push(currentToolCallDict);
+                        currentToolCallDict = null;
+                    }
+                    if (!currentToolCallDict) {
+                        currentToolCallDict = {
+                            id: tc.toolUseId,
+                            type: "function",
+                            function: {
+                                name: toolNameMaps?.fromKiroName ? toolNameMaps.fromKiroName(tc.name) : tc.name,
+                                arguments: ""
+                            }
+                        };
+                    }
+                    if (tc.input) {
+                        currentToolCallDict.function.arguments += normalizeKiroToolInput(tc.input);
+                    }
+                    if (tc.stop) {
+                        try {
+                            const args = JSON.parse(currentToolCallDict.function.arguments);
+                            currentToolCallDict.function.arguments = JSON.stringify(args);
+                        } catch (e) {
+                            logger.warn(`[Kiro] Tool call arguments not valid JSON: ${currentToolCallDict.function.arguments}`);
+                        }
+                        toolCalls.push(currentToolCallDict);
+                        currentToolCallDict = null;
+                    }
+                } else if (event.type === 'toolUseInput' && event.data) {
+                    if (currentToolCallDict && event.data.input) {
+                        currentToolCallDict.function.arguments += normalizeKiroToolInput(event.data.input);
+                    }
+                } else if (event.type === 'toolUseStop' && event.data?.stop) {
+                    if (currentToolCallDict) {
+                        try {
+                            const args = JSON.parse(currentToolCallDict.function.arguments);
+                            currentToolCallDict.function.arguments = JSON.stringify(args);
+                        } catch (e) {
+                            logger.warn(`[Kiro] Tool call arguments not valid JSON: ${currentToolCallDict.function.arguments}`);
+                        }
+                        toolCalls.push(currentToolCallDict);
+                        currentToolCallDict = null;
+                    }
+                }
+            }
+        } else {
+            // 2. 回退到文本正则匹配（兼容已经被转成 utf8 导致二进制帧长度失真的响应）
+            const rawStr = Buffer.isBuffer(rawData) ? rawData.toString('utf8') : String(rawData);
+            const sseEventRegex = /:message-typeevent(\{[^]*?(?=:event-type|$))/g;
+            const legacyEventRegex = /event(\{.*?(?=event\{|$))/gs;
 
-        for (const match of matches) {
-            const potentialJsonBlock = match[1];
-            if (!potentialJsonBlock || potentialJsonBlock.trim().length === 0) {
-                continue;
+            let matches = [...rawStr.matchAll(sseEventRegex)];
+            if (matches.length === 0) {
+                matches = [...rawStr.matchAll(legacyEventRegex)];
             }
 
-            // 尝试找到完整的 JSON 对象
-            let searchPos = 0;
-            while ((searchPos = potentialJsonBlock.indexOf('}', searchPos + 1)) !== -1) {
-                const jsonCandidate = potentialJsonBlock.substring(0, searchPos + 1).trim();
-                try {
-                    const eventData = JSON.parse(jsonCandidate);
-
-                    // 优先处理结构化工具调用事件
-                    if (eventData.name && eventData.toolUseId) {
-                        if (eventData.name === KIRO_PLACEHOLDER_TOOL_NAME || ignoredToolUseIds.has(eventData.toolUseId)) {
-                            // 占位工具调用：丢弃，不生成真实 tool_use
-                            if (!ignoredToolUseIds.has(eventData.toolUseId)) {
-                                logger.warn(`[Kiro] Model attempted to call placeholder tool '${KIRO_PLACEHOLDER_TOOL_NAME}'; dropping it (no real tools were available for this request).`);
-                                ignoredToolUseIds.add(eventData.toolUseId);
-                            }
-                        } else {
-                            if (!currentToolCallDict) {
-                                currentToolCallDict = {
-                                    id: eventData.toolUseId,
-                                    type: "function",
-                                    function: {
-                                        name: toolNameMaps?.fromKiroName ? toolNameMaps.fromKiroName(eventData.name) : eventData.name,
-                                        arguments: ""
-                                    }
-                                };
-                            }
-                            if (eventData.input) {
-                                currentToolCallDict.function.arguments += normalizeKiroToolInput(eventData.input);
-                            }
-                            if (eventData.stop) {
-                                try {
-                                    const args = JSON.parse(currentToolCallDict.function.arguments);
-                                    currentToolCallDict.function.arguments = JSON.stringify(args);
-                                } catch (e) {
-                                    logger.warn(`[Kiro] Tool call arguments not valid JSON: ${currentToolCallDict.function.arguments}`);
-                                }
-                                toolCalls.push(currentToolCallDict);
-                                currentToolCallDict = null;
-                            }
-                        }
-                    } else if (!eventData.followupPrompt && eventData.content) {
-                        // 处理内容，保留原始转义序列以便后续解析工具调用
-                        fullContent += eventData.content;
-                    }
-                    break;
-                } catch (e) {
-                    // JSON 解析失败，继续寻找下一个可能的结束位置
+            for (const match of matches) {
+                const potentialJsonBlock = match[1];
+                if (!potentialJsonBlock || potentialJsonBlock.trim().length === 0) {
                     continue;
+                }
+
+                let searchPos = 0;
+                while ((searchPos = potentialJsonBlock.indexOf('}', searchPos + 1)) !== -1) {
+                    const jsonCandidate = potentialJsonBlock.substring(0, searchPos + 1).trim();
+                    try {
+                        const eventData = JSON.parse(jsonCandidate);
+
+                        if (eventData.name && eventData.toolUseId) {
+                            if (eventData.name === KIRO_PLACEHOLDER_TOOL_NAME || ignoredToolUseIds.has(eventData.toolUseId)) {
+                                if (!ignoredToolUseIds.has(eventData.toolUseId)) {
+                                    logger.warn(`[Kiro] Model attempted to call placeholder tool '${KIRO_PLACEHOLDER_TOOL_NAME}'; dropping it (no real tools were available for this request).`);
+                                    ignoredToolUseIds.add(eventData.toolUseId);
+                                }
+                            } else {
+                                if (!currentToolCallDict) {
+                                    currentToolCallDict = {
+                                        id: eventData.toolUseId,
+                                        type: "function",
+                                        function: {
+                                            name: toolNameMaps?.fromKiroName ? toolNameMaps.fromKiroName(eventData.name) : eventData.name,
+                                            arguments: ""
+                                        }
+                                    };
+                                }
+                                if (eventData.input) {
+                                    currentToolCallDict.function.arguments += normalizeKiroToolInput(eventData.input);
+                                }
+                                if (eventData.stop) {
+                                    try {
+                                        const args = JSON.parse(currentToolCallDict.function.arguments);
+                                        currentToolCallDict.function.arguments = JSON.stringify(args);
+                                    } catch (e) {
+                                        logger.warn(`[Kiro] Tool call arguments not valid JSON: ${currentToolCallDict.function.arguments}`);
+                                    }
+                                    toolCalls.push(currentToolCallDict);
+                                    currentToolCallDict = null;
+                                }
+                            }
+                        } else if (eventData.reasoningText !== undefined || eventData.text !== undefined) {
+                            reasoningContent += (eventData.reasoningText ?? eventData.text ?? '');
+                        } else if (!eventData.followupPrompt && eventData.content) {
+                            fullContent += eventData.content;
+                        }
+                        break;
+                    } catch (e) {
+                        continue;
+                    }
                 }
             }
         }
-        
+
         // 如果还有未完成的工具调用，添加到列表中
         if (currentToolCallDict) {
             toolCalls.push(currentToolCallDict);
@@ -1988,7 +2126,13 @@ async saveCredentialsToFile(filePath, newData) {
         }
 
         const uniqueToolCalls = restoreKiroToolCallNames(deduplicateToolCalls(toolCalls), toolNameMaps);
-        return { content: fullContent || '', toolCalls: uniqueToolCalls };
+        return {
+            content: fullContent || '',
+            reasoningContent: reasoningContent || '',
+            toolCalls: uniqueToolCalls,
+            tokenUsage,
+            contextUsagePercentage
+        };
     }
  
 
@@ -2019,24 +2163,24 @@ async saveCredentialsToFile(filePath, newData) {
         const requestOptions = {};
         try {
             const token = this.accessToken; // Use the already initialized token
-            const headers = {
-                'Authorization': `Bearer ${token}`,
-                'amz-sdk-invocation-id': `${uuidv4()}`,
-                'x-amz-target': 'AmazonCodeWhispererStreamingService.GenerateAssistantResponse',
-                'x-amz-user-agent': 'aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.17593 os/linux lang/rust/1.92.0 m/F app/AmazonQ-For-CLI',
-                'user-agent': 'aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.17593 os/linux lang/rust/1.92.0 md/appVersion-2.10.0 app/AmazonQ-For-CLI'
-            };
-            if (token && (token.startsWith('ksk_') || (this.apiKey && token === this.apiKey))) {
-                headers['TokenType'] = 'API_KEY';
-            }
+            const headers = this._buildCommonAmzHeaders({
+                target: KIRO_CONSTANTS.TARGET_GENERATE_ASSISTANT_RESPONSE,
+                token,
+                accept: KIRO_CONSTANTS.ACCEPT_EVENT_STREAM,
+                attempt: retryCount + 1,
+                maxAttempts: maxRetries,
+                agentMode: 'agent',
+                profileArn: requestData.profileArn
+            });
 
             // 当 model 以 kiro-amazonq 开头时，使用 amazonQUrl，否则使用 baseUrl
-            const requestUrl = model.startsWith('amazonq') ? this.amazonQUrl : this.baseUrl;
+            const requestUrl = model.startsWith('amazonq') ? (this.amazonQUrl || this.baseUrl) : this.baseUrl;
             const axiosConfig = {
                 method: 'post',
                 url: requestUrl,
                 data: requestData,
-                headers
+                headers,
+                responseType: 'arraybuffer'
             };
             await kiroAccountBudget.reserve(kiroBudgetKey(this), this.config, undefined,
                 () => waitForKiroRequestSlot(this.config));
@@ -2048,8 +2192,9 @@ async saveCredentialsToFile(filePath, newData) {
             const status = error.response?.status;
             if (status === 400 || status === 429 || status >= 500) {
                 const body = error.response?.data;
-                const raw = typeof body?.read === 'function'
-                    ? await getNormalizedErrorResponseText(error, { rawBody: true }) : body;
+                let raw = body;
+                if (Buffer.isBuffer(body)) raw = body.toString('utf8');
+                else if (typeof body?.read === 'function') raw = await getNormalizedErrorResponseText(error, { rawBody: true });
                 if (raw !== body) error.response.data = raw;
                 if (applyKiroErrorPolicy(error, raw)) throw error;
             }
@@ -2083,7 +2228,7 @@ async saveCredentialsToFile(filePath, newData) {
             // Handle 403 (Forbidden). Most Kiro 403s are account/policy/quota/profile issues,
             // not expired access tokens, so do not blindly refresh.
             if (status === 403 && !isRetry) {
-                this._handleForbiddenCredentialError(error, 'callApi');
+                await this._handleForbiddenCredentialError(error, 'callApi');
                 // Mark error for credential switch without recording error count
                 error.shouldSwitchCredential = true;
                 error.skipErrorCount = true;
@@ -2408,15 +2553,17 @@ async saveCredentialsToFile(filePath, newData) {
 
     _processApiResponse(response) {
         const toolNameMaps = response?._kiroToolNameMaps;
-        const rawResponseText = Buffer.isBuffer(response.data) ? response.data.toString('utf8') : String(response.data);
+        const rawData = response.data;
+        const rawResponseText = Buffer.isBuffer(rawData) ? rawData.toString('utf8') : String(rawData || '');
         //logger.info(`[Kiro] Raw response length: ${rawResponseText.length}`);
         if (rawResponseText.includes("[Called")) {
             logger.info("[Kiro] Raw response contains [Called marker.");
         }
 
         // 1. Parse structured events and bracket calls from parsed content
-        const parsedFromEvents = this.parseEventStreamChunk(rawResponseText, toolNameMaps);
+        const parsedFromEvents = this.parseEventStreamChunk(rawData, toolNameMaps);
         let fullResponseText = parsedFromEvents.content;
+        const reasoningContent = parsedFromEvents.reasoningContent || '';
         let allToolCalls = [...parsedFromEvents.toolCalls]; // clone
         //logger.info(`[Kiro] Found ${allToolCalls.length} tool calls from event stream parsing.`);
 
@@ -2455,10 +2602,17 @@ async saveCredentialsToFile(filePath, newData) {
         
         // 5. Final content cleanup: convert escaped newlines to literal newlines
         fullResponseText = fullResponseText.replace(/(?<!\\)\\n/g, '\n');
+        const cleanReasoning = reasoningContent.replace(/(?<!\\)\\n/g, '\n');
         
         //logger.info(`[Kiro] Final response text after tool call cleanup: ${fullResponseText}`);
         //logger.info(`[Kiro] Final tool calls after deduplication: ${JSON.stringify(uniqueToolCalls)}`);
-        return { responseText: fullResponseText, toolCalls: uniqueToolCalls };
+        return {
+            responseText: fullResponseText,
+            reasoningText: cleanReasoning,
+            toolCalls: uniqueToolCalls,
+            tokenUsage: parsedFromEvents.tokenUsage || null,
+            contextUsagePercentage: parsedFromEvents.contextUsagePercentage ?? null
+        };
     }
 
     async generateContent(model, requestBody, options = {}) {
@@ -2477,6 +2631,7 @@ async saveCredentialsToFile(filePath, newData) {
             } else if (event.type === 'message_delta') {
                 if (Object.hasOwn(event.delta, 'stop_reason')) message.stop_reason = event.delta.stop_reason;
                 if (Object.hasOwn(event.delta, 'stop_sequence')) message.stop_sequence = event.delta.stop_sequence;
+                if (Object.hasOwn(event.delta, 'stop_details')) message.stop_details = event.delta.stop_details;
                 message.usage = { ...message.usage, ...event.usage };
                 copyKiroUsageDetails(event.usage, message.usage);
             }
@@ -2507,29 +2662,43 @@ async saveCredentialsToFile(filePath, newData) {
     parseAwsEventStreamFrames(frames) {
         const events = [];
         for (const { headers, data } of frames) {
-            const type = headers[':event-type'];
+            const type = headers[':event-type']?.toLowerCase();
+            if (type === 'invalidstateevent') {
+                if (isKiroReasoningExtraction(data.reason)) {
+                    events.push({ type: 'metadata', data: { stopReason: data.reason,
+                        stopDetails: { refusal: { explanation: data.message } } } });
+                } else {
+                    events.push({ type: 'invalidState', data });
+                }
+                continue;
+            }
             for (const field of ['content', 'text', 'name', 'toolUseId', 'signature', 'redactedContent']) {
-                if (type === 'reasoningContentEvent' && ['text', 'signature', 'redactedContent'].includes(field) && data[field] === null) continue;
+                if (type === 'reasoningcontentevent' && ['text', 'signature', 'redactedContent'].includes(field) && data[field] === null) continue;
                 if (data[field] !== undefined && typeof data[field] !== 'string') throw kiroIntegrityError(`invalid ${field} field`);
             }
-            if (type === 'metadataEvent' || Object.hasOwn(data, 'stopReason') || Object.hasOwn(data, 'stop_reason')) {
+            if (type === 'metadataevent' || Object.hasOwn(data, 'stopReason') || Object.hasOwn(data, 'stop_reason')
+                || getKiroMetadataStopReason(data) === 'refusal') {
                 events.push({ type: 'metadata', data });
             }
             if (data.usage && typeof data.usage === 'object') events.push({ type: 'usage', data: data.usage });
-            if (type === 'meteringEvent') {
+            if (type !== 'metadataevent' && readKiroTokenUsage(data)) {
+                events.push({ type: 'tokenUsage', data });
+            }
+            if (type === 'tokenusageevent') continue;
+            if (type === 'meteringevent') {
                 const metering = readKiroMetering(data);
                 if (metering) events.push({ type: 'metering', data: metering });
                 continue;
             }
-            if (type === 'toolUseEvent' || data.toolUseId || data.name && data.input !== undefined) {
+            if (type === 'tooluseevent' || data.toolUseId || data.name && data.input !== undefined) {
                 const toolUseId = data.toolUseId || data.toolUseID || data.tool_use_id;
                 if (data.name) events.push({ type: 'toolUse', data: { ...data, toolUseId } });
                 else if (data.input !== undefined) events.push({ type: 'toolUseInput', data: { ...data, toolUseId } });
                 else if (data.stop !== undefined) events.push({ type: 'toolUseStop', data: { ...data, toolUseId } });
             } else if (data.contextUsagePercentage !== undefined) {
                 events.push({ type: 'contextUsage', data });
-            } else if (type === 'reasoningContentEvent' || data.text !== undefined) {
-                events.push({ type: 'reasoning', data: data.text, signature: data.signature, redactedContent: data.redactedContent });
+            } else if (type === 'reasoningcontentevent' || data.text !== undefined || typeof data.reasoningText === 'string') {
+                events.push({ type: 'reasoning', data: data.text ?? data.reasoningText, signature: data.signature, redactedContent: data.redactedContent });
             } else if (data.content !== undefined && !data.followupPrompt) {
                 events.push({ type: 'content', data: data.content });
             }
@@ -2575,18 +2744,17 @@ async saveCredentialsToFile(filePath, newData) {
         const toolNameMaps = requestData._kiroToolNameMaps;
 
         const token = this.accessToken;
-        const headers = {
-            'Authorization': `Bearer ${token}`,
-            'amz-sdk-invocation-id': `${uuidv4()}`,
-            'x-amz-target': 'AmazonCodeWhispererStreamingService.GenerateAssistantResponse',
-            'x-amz-user-agent': 'aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.17593 os/linux lang/rust/1.92.0 m/F app/AmazonQ-For-CLI',
-            'user-agent': 'aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.17593 os/linux lang/rust/1.92.0 md/appVersion-2.10.0 app/AmazonQ-For-CLI'
-        };
-        if (token && (token.startsWith('ksk_') || (this.apiKey && token === this.apiKey))) {
-            headers['TokenType'] = 'API_KEY';
-        }
+        const headers = this._buildCommonAmzHeaders({
+            target: KIRO_CONSTANTS.TARGET_GENERATE_ASSISTANT_RESPONSE,
+            token,
+            accept: KIRO_CONSTANTS.ACCEPT_EVENT_STREAM,
+            attempt: retryCount + 1,
+            maxAttempts: maxRetries,
+            agentMode: 'agent',
+            profileArn: requestData.profileArn
+        });
 
-        const requestUrl = model.startsWith('amazonq') ? this.amazonQUrl : this.baseUrl;
+        const requestUrl = model.startsWith('amazonq') ? (this.amazonQUrl || this.baseUrl) : this.baseUrl;
 
         let stream = null;
         const onAbort = () => {
@@ -2621,6 +2789,7 @@ async saveCredentialsToFile(filePath, newData) {
         const trace = createKiroRequestTrace(this, model, options, KIRO_PLACEHOLDER_TOOL_NAME);
         let attemptError;
         let upstreamComplete = false;
+        let refusalSeen = false;
 
         try {
             const axiosConfig = {
@@ -2683,9 +2852,21 @@ async saveCredentialsToFile(filePath, newData) {
                 for (const event of events) {
                     trace?.accept(event);
                     signal?.throwIfAborted();
+                    const stopReason = event.type === 'metadata' ? getKiroMetadataStopReason(event.data) : null;
+                    if (stopReason === 'refusal' && !refusalSeen) {
+                        refusalSeen = true;
+                        logger.info('[Kiro Stream] Received an upstream refusal');
+                    }
+                    if (refusalSeen && !['metadata', 'usage', 'metering', 'contextUsage', 'tokenUsage'].includes(event.type)) continue;
+                    if (event.type === 'invalidState') {
+                        const error = new Error(`[Kiro] InvalidStateEvent: ${event.data.message || event.data.reason || 'unknown'}`);
+                        error.kiroInvalidState = event.data;
+                        throw error;
+                    }
                     if (event.type === 'content' && event.data ||
                         event.type === 'reasoning' && (event.data || event.signature || event.redactedContent) ||
-                        event.type === 'toolUse' && event.data.name !== KIRO_PLACEHOLDER_TOOL_NAME) {
+                        event.type === 'toolUse' && event.data.name !== KIRO_PLACEHOLDER_TOOL_NAME ||
+                        stopReason === 'refusal') {
                         meaningfulEventSeen = true;
                         clearTimeout(firstTimer);
                     }
@@ -2725,13 +2906,21 @@ async saveCredentialsToFile(filePath, newData) {
                         clearTimeout(idleTimer);
                         yield { type: 'toolUseStop', toolUseId: event.data.toolUseId, stop: event.data.stop };
                         armIdle();
-                    } else if (['metadata', 'usage', 'metering'].includes(event.type)) {
+                    } else if (event.type === 'metadata') {
+                        clearTimeout(idleTimer);
+                        yield { type: 'metadata', data: event.data, stopReason };
+                        armIdle();
+                    } else if (['usage', 'metering'].includes(event.type)) {
                         clearTimeout(idleTimer);
                         yield { type: event.type, data: event.data };
                         armIdle();
                     } else if (event.type === 'contextUsage') {
                         clearTimeout(idleTimer);
                         yield { type: 'contextUsage', contextUsagePercentage: event.data.contextUsagePercentage };
+                        armIdle();
+                    } else if (event.type === 'tokenUsage') {
+                        clearTimeout(idleTimer);
+                        yield { type: 'tokenUsage', data: event.data };
                         armIdle();
                     }
                 }
@@ -2755,6 +2944,11 @@ async saveCredentialsToFile(filePath, newData) {
             // Cancellation is not an upstream failure and must never retry or
             // switch credentials, even if destroying a socket reports a reset.
             if (signal?.aborted) throw error;
+            // A failure while draining ancillary frames must not replay a confirmed refusal.
+            if (refusalSeen) {
+                logger.warn('[Kiro Stream] Upstream closed with an error after a refusal; keeping the refusal');
+                return;
+            }
             if (error.isKiroAccountUnavailable) throw error;
 
             // A body reset or local-hop failure must never reach AWS account handling.
@@ -2898,7 +3092,7 @@ async saveCredentialsToFile(filePath, newData) {
     //
     // 注意：这个方法本身不对外暴露——对外的 generateContentStream 是下面的薄包装，
     // 它会缓存这里第一次产出的 message_start，直到确认收到过至少一个有意义的事件
-    // （文本/工具调用/思考）才真正转发给调用方。这样即使这里在流结束前检测到
+    // （文本/工具调用/思考/明确拒绝）才真正转发给调用方。这样即使这里在流结束前检测到
     // 完全空的响应并抛错，调用方也从未收到过任何数据，可以安全地整体重试。
     async * _generateContentStreamRaw(model, requestBody, options = {}) {
         const streamStartedAt = performance.now();
@@ -3168,7 +3362,7 @@ async saveCredentialsToFile(filePath, newData) {
 
         // A change of content kind is a hard boundary: tag/escape lookahead
         // belongs before the following reasoning/tool block, never after it.
-        const flushPendingContent = () => {
+        const flushPendingContent = ({ discardIncompleteTool = false } = {}) => {
             const events = [];
             let buffered = streamState.buffer;
             streamState.buffer = '';
@@ -3193,7 +3387,7 @@ async saveCredentialsToFile(filePath, newData) {
             }
             streamState.pendingTextBeforeThinking = '';
             streamState.stripTextLeadingNewlinesAfterThinking = false;
-            events.push(...emitLegacyParts(bracketParser.finish()));
+            events.push(...emitLegacyParts(bracketParser.finish({ discardIncompleteTool })));
             return events;
         };
 
@@ -3208,7 +3402,7 @@ async saveCredentialsToFile(filePath, newData) {
             let upstreamUsage = {};
             let nativeUsage = null;
             let metering = null;
-            let refusalText = null;
+            let refusalDetails = null;
             let loggedLenientStopReason = false;
             // 记录被忽略的占位工具调用 id（详见 KIRO_PLACEHOLDER_TOOL_NAME 说明）
             const ignoredToolUseIds = new Set();
@@ -3257,8 +3451,7 @@ async saveCredentialsToFile(filePath, newData) {
             const upstreamEvents = this.streamApiReal('', finalModel, requestBody, false, 0,
                 { ...options, onUpstreamDispatch: startInputCount });
             for await (const event of toolStream ? toolStream.transform(upstreamEvents) : upstreamEvents) {
-                // Metadata does not satisfy the first meaningful-event deadline.
-                // Keep reading it while accounting runs, so queued token work
+                // Non-terminal metadata can be read while accounting runs, so queued token work
                 // cannot hide content already waiting in the upstream buffer.
                 if (!['contextUsage', 'metadata', 'usage', 'metering'].includes(event.type)) {
                     yield* pushEvents(await messageStart());
@@ -3269,6 +3462,9 @@ async saveCredentialsToFile(filePath, newData) {
                 } else if (event.type === 'contextUsage' && event.contextUsagePercentage) {
                     // 捕获上下文使用百分比（包含输入和输出的总使用量）
                     contextUsagePercentage = event.contextUsagePercentage;
+                } else if (event.type === 'tokenUsage') {
+                    const snapshot = readKiroTokenUsage(event.data);
+                    if (snapshot) nativeUsage = { ...nativeUsage, ...snapshot };
                 } else if (event.type === 'reasoning') {
                     // 原生 reasoning 流（reasoningContentEvent）：直接走 thinking 输出通道，
                     // 不经过 <thinking> 标签扫描（新模型的思考不再内联在 content 标签里）。
@@ -3433,27 +3629,38 @@ async saveCredentialsToFile(filePath, newData) {
                 } else if (event.type === 'metadata') {
                     const rawReason = event.data.stopReason ?? event.data.stop_reason;
                     // UNKNOWN is a declared Kiro value; Kiro IDE treats it as no reported reason.
-                    const reason = typeof rawReason === 'string' && rawReason.toUpperCase() === 'UNKNOWN' ? null : rawReason;
-                    if (reason !== undefined && reason !== null && (typeof reason !== 'string' || !normalizeKiroStopReason(reason))) {
+                    const unknown = typeof rawReason === 'string' && rawReason.toUpperCase() === 'UNKNOWN';
+                    const stopReason = event.stopReason;
+                    if (!refusalDetails && rawReason != null && !unknown && !stopReason) {
                         // Record the raw value so the mapping can be extended from evidence, not guesses.
-                        logger.warn(`[Kiro Stream] Unsupported upstream stop reason: ${String(JSON.stringify(reason)).slice(0, 80)}`);
+                        logger.warn(`[Kiro Stream] Unsupported upstream stop reason: ${String(JSON.stringify(rawReason)).slice(0, 80)}`);
                         // The same body yields the same reason: replaying it only regenerates the
                         // whole answer (buffered/unary) before failing again.
                         const error = kiroIntegrityError('unsupported upstream stop reason');
                         error.isRetryableUpstreamResponseFailure = false;
                         throw error;
                     }
-                    if (!loggedLenientStopReason && typeof rawReason === 'string' && (reason === null || /pause/i.test(reason))) {
+                    if (!refusalDetails && stopReason !== 'refusal' && !loggedLenientStopReason &&
+                        (unknown || typeof rawReason === 'string' && /pause/i.test(rawReason))) {
                         // UNKNOWN and PAUSE_TURN end the turn like Kiro IDE; the log shows how often, in case answers look cut short.
                         logger.info(`[Kiro Stream] Upstream stop reason ${JSON.stringify(rawReason).slice(0, 40)} treated as end of turn`);
                         loggedLenientStopReason = true;
                     }
-                    upstreamStopReason = normalizeKiroStopReason(reason) || upstreamStopReason;
-                    if (upstreamStopReason === 'refusal') refusalText = kiroRefusalText(event.data);
+                    if (stopReason === 'refusal') {
+                        const details = readKiroRefusalDetails(event.data);
+                        refusalDetails = {
+                            type: 'refusal',
+                            category: details.category ?? refusalDetails?.category ?? null,
+                            explanation: details.explanation ?? refusalDetails?.explanation ?? null
+                        };
+                        upstreamStopReason = 'refusal';
+                    } else if (!refusalDetails && stopReason) {
+                        upstreamStopReason = stopReason;
+                    }
                     const snapshot = readKiroTokenUsage(event.data.tokenUsage);
                     if (snapshot) nativeUsage = { ...nativeUsage, ...snapshot };
                     const sequence = Object.hasOwn(event.data, 'stopSequence') ? event.data.stopSequence : event.data.stop_sequence;
-                    if (sequence !== undefined) {
+                    if (!refusalDetails && sequence !== undefined) {
                         if (sequence !== null && typeof sequence !== 'string') throw kiroIntegrityError('invalid upstream stop sequence');
                         upstreamStopSequence = sequence;
                     }
@@ -3469,8 +3676,8 @@ async saveCredentialsToFile(filePath, newData) {
             if (this.config.KIRO_REQUIRE_STOP_REASON === true && !upstreamStopReason) {
                 throw kiroIntegrityError('missing upstream stop reason');
             }
-            yield* pushEvents(flushPendingContent());
-            yield* pushEvents(emitCompletedTools(toolAssembler.finish()));
+            yield* pushEvents(flushPendingContent({ discardIncompleteTool: !!refusalDetails }));
+            if (!refusalDetails) yield* pushEvents(emitCompletedTools(toolAssembler.finish()));
 
             // 原生 reasoningContentEvent 没有 </thinking> 标签；流尾必须显式关闭其 thinking 块。
             // 若接下来需要为纯思考响应补最小文本块，也要先完成这个 stop。
@@ -3480,16 +3687,14 @@ async saveCredentialsToFile(filePath, newData) {
                 streamState.hasThinkingContent &&
                 !streamState.hasVisibleText &&
                 toolCalls.length === 0;
-            if (upstreamStopReason === 'refusal' && !streamState.hasVisibleText) {
-                yield* pushEvents(createTextDeltaEvents(refusalText));
-            } else if (emittedOnlyThinking) {
+            if (!refusalDetails && emittedOnlyThinking) {
                 logger.warn('[Kiro Stream] Thinking-only response received; emitting minimal text and preserving upstream stop reason (max_tokens fallback)');
                 yield* pushEvents(createTextDeltaEvents(' '));
             }
 
             // 真正的空响应：没有文本、没有工具调用、也没有思考内容——Kiro 上游静默地什么都没生成。
             // 不再伪造一次成功的 end_turn，而是抛出可重试的错误，交给上层的凭证切换重试逻辑处理。
-            if (!streamState.hasTextOutput && !streamState.hasThinkingContent && toolCalls.length === 0) {
+            if (!refusalDetails && !streamState.hasTextOutput && !streamState.hasThinkingContent && toolCalls.length === 0) {
                 logger.warn('[Kiro Stream] Empty response detected (no content/toolUse/thinking events received from upstream); signalling for retry.');
                 throw createKiroEmptyResponseError();
             }
@@ -3558,7 +3763,8 @@ async saveCredentialsToFile(filePath, newData) {
                 type: "message_delta",
                 delta: { stop_reason: toolCalls.length > 0 && (!upstreamStopReason || upstreamStopReason === 'end_turn')
                     ? 'tool_use' : (upstreamStopReason || (emittedOnlyThinking ? 'max_tokens' : 'end_turn')),
-                    stop_sequence: upstreamStopSequence },
+                    stop_sequence: refusalDetails ? null : upstreamStopSequence,
+                    ...(refusalDetails ? { stop_details: refusalDetails } : {}) },
                 usage: finalUsage
             };
 
@@ -3608,7 +3814,7 @@ async saveCredentialsToFile(filePath, newData) {
             if (first.done) return;
 
             // Keep empty-response retries safe: do not forward message_start
-            // until the raw generator produces a meaningful content event.
+            // until the raw generator produces content or confirms a refusal.
             const pendingMessageStart = first.value;
             let flushedMessageStart = false;
             const recovery = this.config.KIRO_TRUNCATION_RECOVERY === false ? null
@@ -4028,9 +4234,13 @@ async saveCredentialsToFile(filePath, newData) {
 
     /**
      * Checks if the token is completely expired (cannot be used at all).
+     * API Key 模式无过期概念，始终返回 false。
      * @returns {boolean} - True if token is expired, false otherwise.
      */
     isTokenExpired() {
+        if (this._isApiKeyAuth()) {
+            return false;
+        }
         try {
             if (!this.expiresAt) return true;
             const expirationTime = new Date(this.expiresAt);
@@ -4047,7 +4257,7 @@ async saveCredentialsToFile(filePath, newData) {
     }
 
     async _prepareAccessTokenForRequest(context, options = {}) {
-        if (this.accessToken?.startsWith('ksk_') || this.apiKey && this.accessToken === this.apiKey) return;
+        if (this._isApiKeyAuth()) return;
         const pool = getProviderPoolManager();
         const providerType = this.config.MODEL_PROVIDER || MODEL_PROVIDER.KIRO_API;
         pool?.assertProviderAvailable?.(providerType, this.uuid, {
@@ -4087,9 +4297,14 @@ async saveCredentialsToFile(filePath, newData) {
 
     /**
      * Uses the same configurable refresh window as the pool's scheduled check.
+     * API keys do not expire and always return false.
      */
     isExpiryDateNear() {
+        if (this._isApiKeyAuth()) {
+            return false;
+        }
         try {
+            if (!this.expiresAt) return false;
             const expirationTime = new Date(this.expiresAt);
             const nearMinutes = getKiroRefreshAheadMs(this.config) / 60000;
             const { message, isNearExpiry } = formatExpiryLog('Kiro', expirationTime.getTime(), nearMinutes);
@@ -4127,7 +4342,9 @@ async saveCredentialsToFile(filePath, newData) {
     }
 
     /**
-     * 获取用量限制信息
+     * 获取用量限制信息（参考 decode 手册 §2 GetUsageLimits）
+     * POST https://q.{region}.amazonaws.com/
+     * x-amz-target: AmazonCodeWhispererService.GetUsageLimits
      * @returns {Promise<Object>} 用量限制信息
      */
     async getUsageLimits(options = {}) {
@@ -4152,45 +4369,34 @@ async saveCredentialsToFile(filePath, newData) {
         }
         signal?.throwIfAborted();
 
-        // 内部固定的资源类型
-        const resourceType = 'AGENTIC_REQUEST';
-        
-        // 构建请求 URL
-        let usageLimitsUrl = this.baseUrl;
-        usageLimitsUrl = usageLimitsUrl.replace('generateAssistantResponse', 'getUsageLimits');
-        const params = new URLSearchParams({
-            isEmailRequired: 'true',
-            origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR,
-            resourceType: resourceType
-        });
-        if (this.profileArn) {
-            params.append('profileArn', this.profileArn);
-        }
-        const fullUrl = `${usageLimitsUrl}?${params.toString()}`;
+        const usageLimitsUrl = new URL(this.baseUrl);
+        const useLegacyPath = /\/generateAssistantResponse$/i.test(usageLimitsUrl.pathname);
 
-        // 动态生成 headers
-        const machineId = generateMachineIdFromConfig({
-            uuid: this.uuid,
-            profileArn: this.profileArn,
-            clientId: this.clientId
-        });
-        const kiroVersion = KIRO_CONSTANTS.KIRO_VERSION;
-        const { osName, nodeVersion } = getSystemRuntimeInfo();
-
-        const headers = {
-            'Authorization': `Bearer ${this.accessToken}`,
-            'x-amz-user-agent': `aws-sdk-js/1.0.34 KiroIDE-${kiroVersion}-${machineId}`,
-            'user-agent': `aws-sdk-js/1.0.34 ua/2.1 os/${osName} lang/js md/nodejs#${nodeVersion} api/codewhispererstreaming#1.0.34 m/E KiroIDE-${kiroVersion}-${machineId}`,
-            'amz-sdk-invocation-id': uuidv4(),
-            'amz-sdk-request': 'attempt=1; max=1',
+        const requestData = {
+            origin: KIRO_CONSTANTS.ORIGIN_KIRO_CLI,
+            isEmailRequired: true,
+            resourceType: 'AGENTIC_REQUEST'
         };
-        if (this.accessToken && (this.accessToken.startsWith('ksk_') || (this.apiKey && this.accessToken === this.apiKey))) {
-            headers['TokenType'] = 'API_KEY';
+        const requestProfileArn = resolveKiroRequestProfileArn(this.authMethod, this.profileArn);
+        if (requestProfileArn) {
+            requestData.profileArn = requestProfileArn;
         }
 
+        const headers = this._buildCommonAmzHeaders({
+            target: KIRO_CONSTANTS.TARGET_GET_USAGE_LIMITS,
+            maxAttempts: 3,
+            profileArn: requestProfileArn
+        });
+
+        if (useLegacyPath) {
+            usageLimitsUrl.pathname = usageLimitsUrl.pathname.replace(/generateAssistantResponse$/i, 'getUsageLimits');
+            for (const [key, value] of Object.entries(requestData)) usageLimitsUrl.searchParams.set(key, value);
+            delete headers['x-amz-target'];
+        }
         const axiosConfig = {
-            method: 'get',
-            url: fullUrl,
+            method: useLegacyPath ? 'get' : 'post',
+            url: usageLimitsUrl.href,
+            ...(useLegacyPath ? {} : { data: requestData }),
             headers,
             signal
         };

@@ -9,6 +9,7 @@ import { performance } from 'node:perf_hooks';
 import logger from './logger.js';
 import { convertData, getOpenAIStreamChunkStop, releaseStreamState } from '../convert/convert.js';
 import { ProviderStrategyFactory } from './provider-strategies.js';
+import { clearRequestSystemPrompts, replaceRequestSystemPrompts } from './system-prompt-replacements.js';
 import { getPluginManager } from '../core/plugin-manager.js';
 import { MODEL_PROTOCOL_PREFIX, MODEL_PROVIDER } from './constants.js';
 import { isKiroProviderType } from '../providers/kiro-account-state.js';
@@ -441,7 +442,7 @@ async function hasAlternateAfterQuotaExhaustion(providerPoolManager, config, mod
 }
 
 function applyCredentialCooldown(error, config, providerPoolManager, providerType, pooluuid, logPrefix, model = null, recordModelRejection) {
-    if (error?.isKiroSidecarError) return { recoveryTime: null, credentialMarkedUnhealthy: false, quotaExhausted: false };
+    if (error?.isKiroSidecarError || error?.stopCredentialRetry) return { recoveryTime: null, credentialMarkedUnhealthy: false, quotaExhausted: false };
     const quotaExhausted = error?.quotaExhausted === true;
     // Same model name the pool filters on; the account stays healthy for other models.
     if (error?.kiroModelRejected === true && isKiroProviderType(providerType) && pooluuid && model) {
@@ -1033,8 +1034,7 @@ export async function handleUnifiedResponse(res, responsePayload, isStream, stat
             "Transfer-Encoding": "chunked",
             "X-Accel-Buffering": "no"
         });
-        // Send headers even while awaiting the first upstream token. This does
-        // not count as model output and must not disable empty-response retries.
+        // Flush as soon as the provider-specific stream policy commits to SSE.
         res.flushHeaders?.();
     } else {
         res.writeHead(validatedStatusCode, { 'Content-Type': 'application/json', ...extraHeaders });
@@ -1136,8 +1136,25 @@ async function resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, log
     try {
         // 动态导入以避免循环依赖
         const { getApiServiceWithFallback } = await import('../services/service-manager.js');
-        // Same body, same session: keep the bound account (and its prompt cache) when it can serve.
-        const result = await getApiServiceWithFallback(CONFIG, model, { ...selection, acquireSlot: true, signal });
+        const filteredExcludes = Array.isArray(selection.excludeUuids) ? selection.excludeUuids.filter(Boolean) : [];
+        let result = null;
+        if (filteredExcludes.length > 0) {
+            try {
+                result = await getApiServiceWithFallback(CONFIG, model, {
+                    ...selection,
+                    acquireSlot: true,
+                    signal,
+                    excludeUuids: filteredExcludes
+                });
+            } catch (excludeErr) {
+                if (signal?.aborted || excludeErr.stopCredentialRetry) throw excludeErr;
+                logger.info(`${logPrefix} No alternate credential available outside failed list for ${failureLabel}; falling back to full pool.`);
+            }
+        }
+        if (!result || !result.service) {
+            const { excludeUuids, ...fallbackSelection } = selection;
+            result = await getApiServiceWithFallback(CONFIG, model, { ...fallbackSelection, acquireSlot: true, signal });
+        }
 
         if (result && result.service) {
             logger.info(`${logPrefix} Retrying ${failureLabel} from ${providerLabel} with credential: ${result.uuid} (provider: ${result.actualProviderType})`);
@@ -1187,6 +1204,38 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     const upstreamAbortController = retryContext?.upstreamAbortController || new AbortController();
     // All credential/empty-response retries share the client's cancellation.
     retryContext = { ...retryContext, upstreamAbortController };
+    const streamHeadersSent = retryContext?.streamHeadersSent || { value: Boolean(res?.headersSent) };
+    const ensureStreamHeaders = async () => {
+        if (streamHeadersSent.value || res.headersSent) {
+            streamHeadersSent.value = true;
+            return;
+        }
+        try {
+            await handleUnifiedResponse(res, '', true);
+            streamHeadersSent.value = true;
+        } catch (error) {
+            onClientError(error);
+            throw error;
+        }
+    };
+    const writeStreamTerminalError = async (err, fallbackStatus = 500) => {
+        if (clientDisconnected.value || res.writableEnded) return;
+        try {
+            if (!streamHeadersSent.value && !res.headersSent) {
+                const rawStatusCode = err?.status || err?.statusCode || err?.response?.status || err?.code || fallbackStatus;
+                const statusCode = ensureValidStatusCode(rawStatusCode);
+                const errorResponse = createErrorResponse(err, fromProvider);
+                await handleUnifiedResponse(res, JSON.stringify(errorResponse), false, statusCode, retryAfterResponseHeaders(err));
+                return;
+            }
+            const errorPayload = createStreamErrorResponse(err, fromProvider, nextResponseSequenceNumberRef.value);
+            if (isKiroStream) await writeStreamRecord(errorPayload);
+            else res.write(errorPayload);
+            res.end();
+        } catch (writeErr) {
+            logger.error('[Stream] Failed to write error response:', writeErr.message);
+        }
+    };
     
     // 重试上下文：包含 CONFIG 和重试计数
     // maxRetries: 凭证切换最大次数（跨凭证），默认 5 次
@@ -1348,7 +1397,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
     }
     let hasToolCall = false;
     let hasMessageStop = false; // 跟踪是否已经发送过结束标志（message_stop / done）
-    let nextResponseSequenceNumber = 0;
+    const nextResponseSequenceNumberRef = retryContext?.nextResponseSequenceNumberRef || { value: 0 };
     // finally 必须能访问这两个值：客户端 close、上游 throw 和无终止块 EOF 都要释放状态。
     // generateContentStream 初始化失败前 streamRequestId 仍为空，安全跳过清理。
     let needsConversion = false;
@@ -1582,16 +1631,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             return;
         }
 
-        // Only the outer request writes headers. A header/flush failure belongs
-        // to the downstream connection, not to the selected provider account.
-        if (!isRetry) {
-            try {
-                await handleUnifiedResponse(res, '', true);
-            } catch (error) {
-                onClientError(error);
-                throw error;
-            }
-        }
+        // Kiro uses early heartbeats while waiting for the first upstream token.
+        if (isKiroStream) await ensureStreamHeaders();
 
         // fs.writeFile('request'+Date.now()+'.json', JSON.stringify(requestBody));
         // The service returns a stream in its native format (toProvider).
@@ -1760,6 +1801,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     // fullResponseJson += chunk.type+"\n";
                     if (!clientDisconnected.value && !res.writableEnded) {
                         try {
+                            await ensureStreamHeaders();
                             await writeStreamRecord(`event: ${chunk.type}\n`, () => { anyDataSent = true; });
                         } catch (writeErr) {
                             logger.error('[Stream] Failed to write event:', writeErr.message);
@@ -1776,14 +1818,15 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                 // fullResponseJson += JSON.stringify(chunk)+"\n\n";
                 if (!clientDisconnected.value && !res.writableEnded) {
                     try {
+                        await ensureStreamHeaders();
                         const eventHeader = isKiroStream && addEvent ? `event: ${chunk.type}\n` : '';
                         const record = `${eventHeader}data: ${JSON.stringify(chunk)}\n\n`;
                         await writeStreamRecord(record, () => onModelEventWritten(chunk, record, toolTrace, nativeToolId));
                         if (clientProtocol === MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES) {
                             const sequence = chunk?.sequence_number;
-                            nextResponseSequenceNumber = Number.isInteger(sequence) && sequence >= 0
-                                ? Math.max(nextResponseSequenceNumber, sequence + 1)
-                                : nextResponseSequenceNumber + 1;
+                            nextResponseSequenceNumberRef.value = Number.isInteger(sequence) && sequence >= 0
+                                ? Math.max(nextResponseSequenceNumberRef.value, sequence + 1)
+                                : nextResponseSequenceNumberRef.value + 1;
                         }
                     } catch (writeErr) {
                         logger.error('[Stream] Failed to write data:', writeErr.message);
@@ -1856,23 +1899,14 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (anyDataSent) {
             logger.info(`[Stream Retry] Cannot retry: data already sent to client`);
             // 直接发送错误并结束
-            const errorPayload = createStreamErrorResponse(error, fromProvider, nextResponseSequenceNumber);
-            if (!res.writableEnded) {
-                try {
-                    if (isKiroStream) await writeStreamRecord(errorPayload);
-                    else res.write(errorPayload);
-                    res.end();
-                } catch (writeErr) {
-                    logger.error('[Stream] Failed to write error response:', writeErr.message);
-                }
-            }
+            await writeStreamTerminalError(error, 502);
             responseClosed = true;
             return;
         }
 
         // 协议策略识别出的可重试终止失败和 provider core 抛出的空响应共享独立的小额预算，
         // 不占用凭证切换预算；重试沿用同一 requestBody，不增加会话历史。
-        if (error.isRetryableUpstreamResponseFailure || error.isEmptyUpstreamResponse) {
+        if (!error.stopCredentialRetry && (error.isRetryableUpstreamResponseFailure || error.isEmptyUpstreamResponse)) {
             const attemptsMade = retryContext?.responseFailureRetry ?? retryContext?.emptyResponseRetry ?? 0;
             const failureLabel = error.responseFailureLabel || 'upstream response failure';
             releaseCurrentSlot();
@@ -1881,8 +1915,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             const leaveAccount = error.preferOtherAccount || attemptsMade > 0;
             const switchedFromUuids = leftAccountUuids(retryContext, leaveAccount ? [pooluuid] : []);
             const switchedFromLeases = leftAccountLeases(retryContext, leaveAccount);
+            const failedResponseUuids = [...new Set([...(retryContext?.failedResponseUuids || []), pooluuid].filter(Boolean))];
             const outcome = await resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, '[Stream Retry]', toProvider, failureLabel, upstreamAbortController.signal,
-                { kiroSession: retryContext.kiroSession, preferOtherUuids: switchedFromUuids, preferOtherLeases: switchedFromLeases });
+                { kiroSession: retryContext.kiroSession, preferOtherUuids: switchedFromUuids, preferOtherLeases: switchedFromLeases,
+                    excludeUuids: isKiroStream ? undefined : failedResponseUuids });
 
             if (outcome.aborted) {
                 responseClosed = true;
@@ -1900,8 +1936,11 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                     currentRetry,
                     maxRetries,
                     responseFailureRetry,
+                    failedResponseUuids,
                     clientDisconnected,
                     anyDataSent,
+                    streamHeadersSent,
+                    nextResponseSequenceNumberRef,
                     claudeStreamState
                 };
 
@@ -1923,16 +1962,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
 
             const giveUpError = new Error(`${toProvider} upstream response failed with ${failureLabel} after ${attemptsMade} retr${attemptsMade === 1 ? 'y' : 'ies'} using the same request. Please try again, or /clear your session if this keeps happening.`);
             giveUpError.status = 502;
-            const errorPayload = createStreamErrorResponse(giveUpError, fromProvider, nextResponseSequenceNumber);
-            if (!clientDisconnected.value && !res.writableEnded) {
-                try {
-                    if (isKiroStream) await writeStreamRecord(errorPayload);
-                    else res.write(errorPayload);
-                    res.end();
-                } catch (writeErr) {
-                    logger.error('[Stream] Failed to write error response:', writeErr.message);
-                }
-            }
+            giveUpError.responseFailureCode = error.responseFailureCode || 'UPSTREAM_RESPONSE_FAILURE';
+            await writeStreamTerminalError(giveUpError, 502);
             responseClosed = true;
             return;
         }
@@ -1941,7 +1972,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         const status = getErrorStatusCode(error);
         
         // 检查是否应该跳过错误计数（用于 429/5xx 等需要直接切换凭证的情况）
-        const skipErrorCount = error.skipErrorCount === true;
+        const skipErrorCount = error.skipErrorCount === true || error.stopCredentialRetry === true;
         // 检查是否应该切换凭证（用于 429/5xx/402/403 等情况）
         const shouldSwitchCredential = error.shouldSwitchCredential === true;
         const isCredentialRefresh = isKiroStream && (error.kiroCredentialRefresh === true || error.kiroUnavailableReason === 'refresh');
@@ -1989,7 +2020,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         
         // 凭证已被标记为不健康后，尝试切换到新凭证重试
         // 不再依赖状态码判断，只要凭证被标记不健康且可以重试，就尝试切换
-        if (credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
+        if (!error.stopCredentialRetry && credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
             // 额度耗尽立即换号；其它错误保留抖动，并在等待前释放当前插槽。
             releaseCurrentSlot();
             const selection = { excludeUuids: exhaustedUuids, preferOtherUuids: switchedFromUuids, preferOtherLeases: switchedFromLeases, kiroSession: retryContext.kiroSession };
@@ -2030,6 +2061,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
                         maxRetries,
                         clientDisconnected,  // 传递断开状态
                         anyDataSent,         // 传递数据发送状态
+                        streamHeadersSent,   // 传递响应头发送状态
+                        nextResponseSequenceNumberRef,
                         claudeStreamState
                     };
                     
@@ -2057,17 +2090,8 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             }
         }
 
-        // 使用新方法创建符合 fromProvider 格式的流式错误响应
-        const errorPayload = createStreamErrorResponse(error, fromProvider, nextResponseSequenceNumber);
-        if (!clientDisconnected.value && !res.writableEnded) {
-            try {
-                if (isKiroStream) await writeStreamRecord(errorPayload);
-                else res.write(errorPayload);
-                res.end();
-            } catch (writeErr) {
-                logger.error('[Stream] Failed to write error response:', writeErr.message);
-            }
-        }
+        // 未提交 SSE 头时返回规范的 HTTP 状态码 + JSON 错误体；已提交则写 SSE error 帧。
+        await writeStreamTerminalError(error, 500);
         responseClosed = true;
     } finally {
         clearInterval(heartbeat);
@@ -2090,9 +2114,10 @@ export async function handleStreamRequest(res, service, model, requestBody, from
             res.off('error', onClientError);
         }
         
-        // 只在非重试或重试失败时才发送结束标记
-        // 如果是重试成功，递归调用会处理结束标记
-        if (!responseClosed && !clientDisconnected.value && !isRetry) {
+        // 只在非重试且已实际提交 SSE 流时才发送结束标记
+        // 如果重试在未发头阶段彻底失败，writeStreamTerminalError 已经通过 JSON 响应结束 res（res.writableEnded === true），
+        // 且 streamHeadersSent.value 为 false，绝不能再往未发头的响应里写 SSE [DONE]。
+        if (!responseClosed && !clientDisconnected.value && !isRetry && streamHeadersSent.value) {
             // 根据客户端协议发送相应的流式结束标记
             const clientProtocol = getProtocolPrefix(fromProvider);
             if (!res.writableEnded) {
@@ -2260,7 +2285,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
 
         // 协议策略识别出的可重试终止失败和 provider core 抛出的空响应共享独立的小额预算，
         // 不占用凭证切换预算；重试沿用同一 requestBody，不增加会话历史。
-        if (error.isRetryableUpstreamResponseFailure || error.isEmptyUpstreamResponse) {
+        if (!error.stopCredentialRetry && (error.isRetryableUpstreamResponseFailure || error.isEmptyUpstreamResponse)) {
             const attemptsMade = retryContext?.responseFailureRetry ?? retryContext?.emptyResponseRetry ?? 0;
             const failureLabel = error.responseFailureLabel || 'upstream response failure';
             releaseCurrentSlot();
@@ -2269,8 +2294,10 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
             const leaveAccount = error.preferOtherAccount || attemptsMade > 0;
             const switchedFromUuids = leftAccountUuids(retryContext, leaveAccount ? [pooluuid] : []);
             const switchedFromLeases = leftAccountLeases(retryContext, leaveAccount);
+            const failedResponseUuids = [...new Set([...(retryContext?.failedResponseUuids || []), pooluuid].filter(Boolean))];
             const outcome = await resolveRetryableUpstreamResponse(CONFIG, model, attemptsMade, '[Unary Retry]', toProvider, failureLabel, retryContext?.upstreamAbortController?.signal,
-                { kiroSession: retryContext?.kiroSession, preferOtherUuids: switchedFromUuids, preferOtherLeases: switchedFromLeases });
+                { kiroSession: retryContext?.kiroSession, preferOtherUuids: switchedFromUuids, preferOtherLeases: switchedFromLeases,
+                    excludeUuids: isKiroProviderType(toProvider) ? undefined : failedResponseUuids });
 
             if (outcome.aborted) return;
             if (outcome.retry) {
@@ -2283,7 +2310,8 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
                     CONFIG,
                     currentRetry,
                     maxRetries,
-                    responseFailureRetry
+                    responseFailureRetry,
+                    failedResponseUuids
                 };
 
                 return await handleUnaryRequest(
@@ -2304,6 +2332,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
 
             const giveUpError = new Error(`${toProvider} upstream response failed with ${failureLabel} after ${attemptsMade} retr${attemptsMade === 1 ? 'y' : 'ies'} using the same request. Please try again, or /clear your session if this keeps happening.`);
             giveUpError.status = 502;
+            giveUpError.responseFailureCode = error.responseFailureCode || 'UPSTREAM_RESPONSE_FAILURE';
             const errorResponse = createErrorResponse(giveUpError, fromProvider);
             await handleUnifiedResponse(res, JSON.stringify(errorResponse), false, 502);
             return;
@@ -2313,7 +2342,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         const status = getErrorStatusCode(error);
         
         // 检查是否应该跳过错误计数（用于 429/5xx 等需要直接切换凭证的情况）
-        const skipErrorCount = error.skipErrorCount === true;
+        const skipErrorCount = error.skipErrorCount === true || error.stopCredentialRetry === true;
         // 检查是否应该切换凭证（用于 429/5xx/402/403 等情况）
         const shouldSwitchCredential = error.shouldSwitchCredential === true;
         const isCredentialRefresh = isKiroRequest && (error.kiroCredentialRefresh === true || error.kiroUnavailableReason === 'refresh');
@@ -2359,7 +2388,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         
         // 凭证已被标记为不健康后，尝试切换到新凭证重试
         // 不再依赖状态码判断，只要凭证被标记不健康且可以重试，就尝试切换
-        if (credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
+        if (!error.stopCredentialRetry && credentialMarkedUnhealthy && quotaHasAlternate && currentRetry < maxRetries && providerPoolManager && CONFIG) {
             // 额度耗尽立即换号；其它错误保留抖动，并在等待前释放当前插槽。
             releaseCurrentSlot();
             const selection = { excludeUuids: exhaustedUuids, preferOtherUuids: switchedFromUuids, preferOtherLeases: switchedFromLeases, kiroSession: retryContext.kiroSession };
@@ -2683,8 +2712,18 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         const selectionMs = performance.now() - selectionStartedAt;
         const preprocessingStartedAt = performance.now();
         // 1. Convert request body from client format to backend format, if necessary.
-        // 使用浅拷贝以避免直接变异 originalRequestBody，保持原始数据的纯净性以供后续钩子使用
-        let processedRequestBody = { ...originalRequestBody };
+        // 转换和系统提示词处理可能修改嵌套消息，保留独立的原始请求供监控使用。
+        let processedRequestBody = structuredClone(originalRequestBody);
+        const targetProtocol = getProtocolPrefix(toProvider);
+        const promptProtocol = targetProtocol === MODEL_PROTOCOL_PREFIX.FORWARD ? fromProvider : targetProtocol;
+        const replacementRules = CONFIG.SYSTEM_PROMPT_REPLACEMENTS;
+        const overwritePrompt = CONFIG.SYSTEM_PROMPT_MODE === 'overwrite' &&
+            CONFIG.SYSTEM_PROMPT_FILE_PATH && CONFIG.SYSTEM_PROMPT_CONTENT != null;
+        if (overwritePrompt && fromProvider !== promptProtocol) {
+            clearRequestSystemPrompts(processedRequestBody, fromProvider);
+        } else if (targetProtocol === MODEL_PROTOCOL_PREFIX.GROK) {
+            replaceRequestSystemPrompts(processedRequestBody, fromProvider, replacementRules);
+        }
 
         // 将 _monitorRequestId 注入到 requestBody 中，以便在 service 内部访问
         if (CONFIG._monitorRequestId) {
@@ -2725,7 +2764,10 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         }
 
         // 3. Apply system prompt from file if configured.
-        processedRequestBody = await _applySystemPromptFromFile(CONFIG, processedRequestBody, toProvider);
+        processedRequestBody = await _applySystemPromptFromFile(CONFIG, processedRequestBody, promptProtocol);
+        if (targetProtocol !== MODEL_PROTOCOL_PREFIX.GROK) {
+            replaceRequestSystemPrompts(processedRequestBody, promptProtocol, replacementRules);
+        }
         await _manageSystemPrompt(processedRequestBody, toProvider);
 
         // 4. Log the incoming prompt (after potential conversion to the backend's format).
