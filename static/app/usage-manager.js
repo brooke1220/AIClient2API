@@ -456,7 +456,7 @@ function createInstanceUsageCard(instance, providerType) {
             </div>
             ${instance.success && quotaStateLabel ? `
             <div class="collapsed-summary-row collapsed-summary-usage-row"><span>${quotaStateLabel}</span></div>
-            ` : instance.success ? `
+            ` : instance.success && summary.unit === 'percent' && summary.usedPercent === null ? '' : instance.success ? `
             <div class="collapsed-summary-row collapsed-summary-usage-row">
                 <div class="collapsed-progress-bar ${summary.status}"><div class="progress-fill" style="width: ${summary.usedPercent}%"></div></div>
                 <span class="collapsed-percent">
@@ -535,12 +535,14 @@ function renderUsageDetails(usage) {
         container.appendChild(state);
     }
 
-    if (typeof summary?.usedPercent === 'number') {
+    if (typeof summary?.usedPercent === 'number' && !quotaStateLabel) {
+        const totalLabelKey = summary.aggregation === 'max' ? 'usage.antigravity.highestUsage'
+            : summary.aggregation === 'model-average' ? 'usage.antigravity.averageModelUsage' : 'usage.card.totalUsage';
         const total = document.createElement('div');
         total.className = 'usage-section total-usage';
         total.innerHTML = `
             <div class="total-usage-header">
-                <span class="total-label"><i class="fas fa-chart-pie"></i> <span>${summary.quotaType ? getCopilotQuotaLabel(summary.quotaType) : t('usage.card.totalUsage')}</span></span>
+                <span class="total-label"><i class="fas fa-chart-pie"></i> <span>${summary.quotaType ? getCopilotQuotaLabel(summary.quotaType) : t(totalLabelKey)}</span></span>
                 <span class="total-value">${summary.usedPercent.toFixed(1)}%</span>
             </div>
             <div class="progress-bar ${summary.status}"><div class="progress-fill" style="width: ${summary.usedPercent}%"></div></div>
@@ -555,15 +557,23 @@ function renderUsageDetails(usage) {
         const breakdown = document.createElement('div');
         breakdown.className = 'usage-section usage-breakdown-compact';
         items.forEach(item => {
-            const val = item.unit === 'percent' ? `${item.percent.toFixed(1)}%` : `${formatNumber(item.used)} / ${formatNumber(item.limit)}`;
-            const label = summary?.quotaType ? t('usage.copilot.requestsUsed') : item.label;
+            const amountOnly = item.unit === 'remaining-amount';
+            const val = amountOnly ? t('usage.antigravity.remainingAmount', { amount: item.remainingAmount })
+                : item.unit === 'percent' ? `${item.percent.toFixed(1)}%` : `${formatNumber(item.used)} / ${formatNumber(item.limit)}`;
+            let label = summary?.quotaType ? t('usage.copilot.requestsUsed') : item.label;
+            if (item.window === 'weekly' || item.window === '5h') {
+                label = `${label} · ${t(`usage.antigravity.window.${item.window}`)}`;
+            } else if (item.quotaSource === 'model') {
+                label = `${label} · ${t('usage.antigravity.modelQuota')}`;
+            }
             const itemEl = document.createElement('div');
             itemEl.className = 'breakdown-item-compact';
             itemEl.innerHTML = `
-                <div class="breakdown-header-compact"><span class="breakdown-name">${label}</span><span class="breakdown-usage">${val}</span></div>
-                <div class="progress-bar-small ${item.status}"><div class="progress-fill" style="width: ${item.percent}%"></div></div>
+                <div class="breakdown-header-compact"><span class="breakdown-name"></span><span class="breakdown-usage">${val}</span></div>
+                ${amountOnly ? '' : `<div class="progress-bar-small ${item.status}"><div class="progress-fill" style="width: ${item.percent}%"></div></div>`}
                 ${item.resetAt ? `<div class="extra-usage-info reset-time"><i class="fas fa-history"></i> ${formatDate(item.resetAt)}</div>` : ''}
             `;
+            itemEl.querySelector('.breakdown-name').textContent = label;
             breakdown.appendChild(itemEl);
         });
         container.appendChild(breakdown);

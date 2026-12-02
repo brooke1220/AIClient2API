@@ -19,7 +19,7 @@ import {
 import { broadcastEvent } from '../ui-modules/event-broadcast.js';
 import { ENDPOINT_TYPE } from '../utils/common.js';
 import { quotaFamilyForModel } from './gemini/antigravity-quota-family.js';
-import { isAntigravityPoolPaused } from './gemini/antigravity-pool-guard.js';
+import { isAntigravityCredentialPaused } from './gemini/antigravity-credential-guard.js';
 import { KiroSessionAffinity } from './claude/kiro-session.js';
 import { kiroAccountBudget, kiroBudgetKeyForConfig } from './claude/kiro-account-budget.js';
 import { kiroModelCapabilityScope } from './claude/kiro-model-cache.js';
@@ -34,11 +34,6 @@ function kiroPauseSnapshot(provider, config) {
         config.scheduledRecoveryTime, config.isDisabled, config.needsRefresh,
         config.lastErrorTime, config.lastErrorMessage
     ]);
-}
-
-function isProviderPoolPaused(providerType) {
-    return isAntigravityPoolPaused() && (providerType === MODEL_PROVIDER.ANTIGRAVITY ||
-        providerType?.startsWith(`${MODEL_PROVIDER.ANTIGRAVITY}-`));
 }
 
 function getCustomModelAliasesForProvider(config, providerType) {
@@ -247,7 +242,8 @@ export class ProviderPoolManager {
             
             // 挑选当前提供商下需要预热的节点
             const candidates = pool
-                .filter(p => p.config.isHealthy && !p.config.isDisabled && !this.refreshingUuids.has(p.uuid))
+                .filter(p => p.config.isHealthy && !p.config.isDisabled && !this.refreshingUuids.has(p.uuid) &&
+                    !this._isProviderCredentialPaused(providerType, p.config))
                 .sort((a, b) => {
                     // 优先级 A: 明确标记需要刷新的
                     if (a.config.needsRefresh && !b.config.needsRefresh) return -1;
@@ -708,10 +704,10 @@ export class ProviderPoolManager {
      * @private
      */
     async _refreshNodeToken(providerType, providerStatus, force = false) {
-        if (isProviderPoolPaused(providerType)) return;
         const currentConfig = () => isKiroProviderType(providerType)
             ? providerStatus.state._slotConfig || providerStatus.config : providerStatus.config;
         let config = currentConfig();
+        if (this._isProviderCredentialPaused(providerType, config)) return;
         if (getKiroAccountUnavailableError(providerType, config, { allowUnhealthy: true, allowNeedsRefresh: true })) return;
         
         // 检查刷新次数是否已达上限（最大5次）
@@ -917,7 +913,15 @@ export class ProviderPoolManager {
      * 获取指定类型的健康节点数量
      */
     getHealthyCount(providerType) {
-        return (this.providerStatus[providerType] || []).filter(p => p.config.isHealthy && !p.config.isDisabled).length;
+        return this.getProviderStats(providerType).healthy;
+    }
+
+    _isProviderCredentialPaused(providerType, config) {
+        if (providerType !== MODEL_PROVIDER.ANTIGRAVITY && !providerType?.startsWith(`${MODEL_PROVIDER.ANTIGRAVITY}-`)) return false;
+        const path = Object.hasOwn(config, 'ANTIGRAVITY_OAUTH_CREDS_FILE_PATH')
+            ? config.ANTIGRAVITY_OAUTH_CREDS_FILE_PATH
+            : this.globalConfig.ANTIGRAVITY_OAUTH_CREDS_FILE_PATH;
+        return isAntigravityCredentialPaused(path);
     }
 
     /**
@@ -1287,7 +1291,6 @@ export class ProviderPoolManager {
      * @private
      */
     async _doSelectProvider(providerType, requestedModel, options) {
-        if (isProviderPoolPaused(providerType)) return null;
         const availableProviders = this.providerStatus[providerType] || [];
         
         // 检查并恢复已到恢复时间的提供商
@@ -1320,7 +1323,8 @@ export class ProviderPoolManager {
         };
         let availableAndHealthyProviders = availableProviders.filter(p =>
             p.config.isHealthy && !p.config.isDisabled && !p.config.needsRefresh &&
-            !excludedUuids.has(p.config.uuid) && !getKiroAccountUnavailableError(providerType, p.config)
+            !excludedUuids.has(p.config.uuid) && !getKiroAccountUnavailableError(providerType, p.config) &&
+            !this._isProviderCredentialPaused(providerType, p.config)
         );
 
         // Antigravity has independent quota books for Gemini and third-party (Claude/GPT)
@@ -1378,6 +1382,8 @@ export class ProviderPoolManager {
             availableAndHealthyProviders = modelFilteredProviders;
         }
 
+        // Tier discovery above can quarantine a credential while selection is in progress.
+        availableAndHealthyProviders = availableAndHealthyProviders.filter(p => !this._isProviderCredentialPaused(providerType, p.config));
         if (availableAndHealthyProviders.length === 0) {
             // Self-healing: 当所有凭证都因错误被标记为不健康时，自动重置失败计数并重新启用
             // 仅重置支持当前模型的失败凭证，保留禁用、暂停、冷却和正在刷新的状态。
@@ -1801,7 +1807,7 @@ export class ProviderPoolManager {
         if (providers.length === 0) {
             return true;
         }
-        return providers.every(p => !p.config.isHealthy || p.config.isDisabled);
+        return providers.every(p => !p.config.isHealthy || p.config.isDisabled || this._isProviderCredentialPaused(providerType, p.config));
     }
 
     /**
@@ -1821,7 +1827,7 @@ export class ProviderPoolManager {
         for (const p of providers) {
             if (p.config.isDisabled) {
                 stats.disabled++;
-            } else if (p.config.isHealthy) {
+            } else if (p.config.isHealthy && !this._isProviderCredentialPaused(providerType, p.config)) {
                 stats.healthy++;
             } else {
                 stats.unhealthy++;
@@ -1870,6 +1876,7 @@ export class ProviderPoolManager {
                     if (includeUnavailable || models.some(model => !isAntigravityModelListed(model, 'free-tier'))) {
                         const accountAvailability = [];
                         for (const providerStatus of this.providerStatus[providerType]) {
+                            if (this._isProviderCredentialPaused(providerType, providerStatus.config)) continue;
                             let tierId;
                             let accountModelIds = null;
                             let discoverySource = 'unknown';
@@ -1898,6 +1905,7 @@ export class ProviderPoolManager {
                             } catch (err) {
                                 this._log('debug', `Failed to inspect Antigravity account tier for ${providerStatus.uuid}: ${err.message}`);
                             }
+                            if (this._isProviderCredentialPaused(providerType, providerStatus.config)) continue;
                             accountAvailability.push({
                                 tierId,
                                 modelIds: accountModelIds,
@@ -2654,9 +2662,9 @@ export class ProviderPoolManager {
             }
             
             for (const providerStatus of this.providerStatus[providerType]) {
-                if (isProviderPoolPaused(providerType)) break;
                 const providerConfig = providerStatus.config;
                 if (getKiroAccountUnavailableError(providerType, providerConfig, { allowUnhealthy: true })) continue;
+                if (this._isProviderCredentialPaused(providerType, providerConfig)) continue;
 
                 // 如果提供商有 scheduledRecoveryTime 且未到恢复时间，跳过健康检查
                 if (providerConfig.scheduledRecoveryTime && !providerConfig.isHealthy) {
@@ -2761,6 +2769,7 @@ export class ProviderPoolManager {
                     continue;
                 }
                 
+                if (this._isProviderCredentialPaused(providerType, provider.config)) continue;
                 totalProviders++;
                 providersToCheck.push({ providerType, provider, uuid: provider.config.uuid, customName: provider.config.customName });
             }
@@ -2772,7 +2781,7 @@ export class ProviderPoolManager {
         let failCount = 0;
         
         for (const { providerType, provider, uuid, customName } of providersToCheck) {
-            if (isProviderPoolPaused(providerType)) continue;
+            if (this._isProviderCredentialPaused(providerType, provider.config)) continue;
             // A previous probe can change another node while this batch runs.
             if (getKiroAccountUnavailableError(providerType, provider.config, { allowUnhealthy: true })) continue;
             const providerCheckStart = Date.now();
