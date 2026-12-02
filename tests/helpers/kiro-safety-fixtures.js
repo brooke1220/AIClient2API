@@ -57,3 +57,4 @@ export function response() {
 }
 // Wire key used by the editor's feature-configuration response for system_field_injection.
 export const systemFieldFeatureKey = '2baac88264069c460f17175771938783595b0a429862b257a97735a0c6e7c03a';
+export const missingAssistantTurn = '(No assistant response was recorded for the preceding turn. This placeholder was inserted automatically to preserve message alternation — it is not a reply the assistant produced.)';

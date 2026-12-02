@@ -1,16 +1,20 @@
 import { createHash } from 'node:crypto';
 import { v5 as uuidv5 } from 'uuid';
 const digest = value => createHash('sha256').update(value).digest('hex');
+const isSessionId = value => typeof value === 'string' && value.length <= 1024 && value.trim().length > 0;
+const sessionKey = (scope, id) => digest(JSON.stringify([scope, id]));
+const SPEC_MODES = new Set(['spec', 'quick-spec', 'bug-fix']);
 
 /** Session identifiers are always hashed with the authenticated downstream scope. */
 export function createKiroSessionContext(body = {}, scope = 'standalone') {
-    let user = body.metadata?.user_id;
+    const { metadata } = body;
+    let user = metadata?.user_id;
     if (typeof user === 'string' && user.length < 4096) {
         try { user = JSON.parse(user); } catch { /* Claude Code also sends user_…_session_UUID */ }
     }
-    let session = body.metadata?.session_id || user?.session_id || body.session_id || body.conversation_id;
+    let session = metadata?.session_id || user?.session_id || body.session_id || body.conversation_id;
     if (!session && typeof user === 'string') session = user.match(/(?:^|_)session_([a-zA-Z0-9-]{8,128})(?:$|_)/)?.[1];
-    if (typeof session !== 'string' || !session.trim() || session.length > 1024) session = null;
+    if (!isSessionId(session)) session = null;
     if (!session) {
         const messages = Array.isArray(body.messages) ? body.messages : [];
         const contents = Array.isArray(body.contents) ? body.contents : [];
@@ -22,8 +26,17 @@ export function createKiroSessionContext(body = {}, scope = 'standalone') {
         const system = body.system || body.instructions || body.systemInstruction || body.system_instruction || systemMessages;
         session = JSON.stringify([system, first]);
     }
-    const hash = digest(JSON.stringify([scope, session]));
-    return { key: hash, conversationId: uuidv5(hash, uuidv5.URL) };
+    const key = sessionKey(scope, session);
+    const conversationId = uuidv5(key, uuidv5.URL);
+    const root = metadata?.['kiro:root_conversation_id'];
+    const continuation = metadata?.['kiro:agent_continuation_id'];
+    const mode = metadata?.['kiro:mode_identifier'];
+    const result = { key, conversationId };
+    if (isSessionId(root)) result.rootConversationId = uuidv5(sessionKey(scope, root), uuidv5.URL);
+    if (isSessionId(continuation)) result.agentContinuationId = uuidv5(continuation, conversationId);
+    if (mode === 'vibe' || SPEC_MODES.has(mode)) result.modeIdentifier = mode;
+    if (SPEC_MODES.has(mode) || metadata?.['kiro:agent_task_type'] === 'spectask') result.agentTaskType = 'spectask';
+    return result;
 }
 
 export function kiroClientScope(req, authConfig = {}) {

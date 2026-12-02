@@ -6,8 +6,9 @@ jest.mock('../src/utils/logger.js', () => ({ __esModule: true, default: { info: 
 
 import logger from '../src/utils/logger.js';
 import { KiroApiService } from '../src/providers/claude/claude-kiro.js';
-import { KiroCreateResponseStream } from '../src/providers/claude/kiro-create-response.js';
-import { collect, service, systemFieldFeatureKey } from './helpers/kiro-safety-fixtures.js';
+import { KiroCreateResponseStream, placeCreateResponseInstructionsInInput } from '../src/providers/claude/kiro-create-response.js';
+import { createKiroSessionContext } from '../src/providers/claude/kiro-session.js';
+import { collect, missingAssistantTurn, service, systemFieldFeatureKey } from './helpers/kiro-safety-fixtures.js';
 
 const model = 'claude-opus-5.5';
 const event = (type, fields) => ({ type, ...fields });
@@ -72,11 +73,15 @@ test('OAuth sends CreateResponse with independent instructions, history, tools a
     const config = adapter.mock.calls[0][0];
     expect(config).toMatchObject({ url: 'https://runtime.us-east-1.kiro.dev/v1/responses', method: 'post', maxRedirects: 0, responseType: 'stream' });
     expect(config.headers.toJSON()).toMatchObject({ 'Content-Type': 'application/json', Accept: 'text/event-stream',
-        'x-amzn-kiro-origin': 'AI_EDITOR', 'x-amzn-kiro-profile': value.profileArn });
+        'x-amzn-kiro-origin': 'AI_EDITOR', 'x-amzn-kiro-profile': value.profileArn,
+        'x-amzn-codewhisperer-optout': 'true', 'user-agent': 'AIClient2API' });
     expect(config.headers.toJSON()).not.toHaveProperty('X-Amz-Target');
-    expect(JSON.parse(config.data)).toEqual({ model, stream: true, origin: 'AI_EDITOR', profileArn: value.profileArn,
+    const sent = JSON.parse(config.data);
+    expect(sent.metadata['kiro:conversation_id']).toEqual(expect.any(String));
+    expect(sent).toEqual({ model, stream: true, origin: 'AI_EDITOR', profileArn: value.profileArn,
         instructions: 'system-one\n\nsystem-two', reasoning: { effort: 'xhigh' },
-        metadata: { 'kiro:agent_mode': 'default-v2', 'kiro:conversation_id': expect.any(String) },
+        metadata: { 'kiro:agent_mode': 'default-v2', 'kiro:conversation_id': expect.any(String),
+            'kiro:root_conversation_id': sent.metadata['kiro:conversation_id'] },
         input: [
             { role: 'user', content: 'read a file' },
             { type: 'reasoning', summary: [], encrypted_content: JSON.stringify({ reasoningText: { text: 'signed reasoning', signature: 'mock-signature' } }) },
@@ -90,6 +95,23 @@ test('OAuth sends CreateResponse with independent instructions, history, tools a
     expect(summary).toContain('"wireEffort":"xhigh"');
     expect(summary).not.toContain('system-one');
     expect(summary).not.toContain('mock-signature');
+});
+
+test.each([
+    ['claude-sonnet-5', 'disabled', 'xhigh', { type: 'disabled', effort: 'high' }],
+    ['claude-sonnet-5', 'disabled', 'max', { type: 'disabled', effort: 'high' }],
+    ['claude-sonnet-5', 'disabled', 'low', { type: 'disabled', effort: 'low' }],
+    ['claude-sonnet-5', 'disabled', undefined, { type: 'disabled' }],
+    ['claude-sonnet-5', 'adaptive', 'max', { type: 'adaptive', effort: 'max' }],
+    [model, 'disabled', 'xhigh', { effort: 'xhigh' }]
+])('maps CreateResponse reasoning for %s, %s, %s', async (name, type, effort, reasoning) => {
+    const { value, adapter } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
+    await value.generateContent(name, {
+        messages: [{ role: 'user', content: 'hello' }],
+        thinking: { type },
+        ...(effort !== undefined && { output_config: { effort } })
+    });
+    expect(JSON.parse(adapter.mock.lastCall[0].data).reasoning).toEqual(reasoning);
 });
 
 test('streams signed reasoning and tool arguments once, using call ID instead of the SSE item ID', async () => {
@@ -124,7 +146,9 @@ test('recovers from disabled instructions without dropping prompt, tool history 
     const [initial, retry] = adapter.mock.calls.map(([config]) => JSON.parse(config.data));
     const { instructions, ...original } = initial;
     expect(instructions).toBe('system context');
-    expect(retry).toEqual({ ...original, input: [{ role: 'user', content: 'system context\n\nread a file' }, ...original.input.slice(1)] });
+    expect(retry).toEqual({ ...original, input: [
+        { role: 'user', content: 'system context' }, { role: 'assistant', content: missingAssistantTurn }, ...original.input
+    ] });
     expect(retry.reasoning).toEqual({ effort: 'xhigh' });
     expect(body.messages[0].content).toBe('read a file');
     const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60 * 1000);
@@ -159,10 +183,60 @@ test.each([undefined, false, 'true'])('uses the compatible CreateResponse body w
     expect(features).toHaveBeenCalledTimes(1);
     const sent = JSON.parse(adapter.mock.calls[0][0].data);
     expect(sent).not.toHaveProperty('instructions');
-    expect(sent).toMatchObject({ input: [{ role: 'user', content: 'system context\n\nhello' }], reasoning: { effort: 'xhigh' } });
+    expect(sent).toMatchObject({ input: [
+        { role: 'user', content: 'system context' }, { role: 'assistant', content: missingAssistantTurn },
+        { role: 'user', content: 'hello' }
+    ], reasoning: { effort: 'xhigh' } });
     const trace = logger.info.mock.calls.map(([line]) => line).find(line => line.startsWith('[Kiro Trace]'));
     expect(trace).toContain('"wireInstructionsInInput":true');
     expect(trace).not.toContain('"instructionsRejected"');
+});
+
+test('keeps the first multimodal user item intact when the system text becomes its own turn', () => {
+    const first = { role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,mock' }] };
+    const result = placeCreateResponseInstructionsInInput({ instructions: 'rules', input: [first] });
+    expect(result).toEqual({ input: [
+        { role: 'user', content: 'rules' }, { role: 'assistant', content: missingAssistantTurn }, first
+    ] });
+    expect(result.input[2]).toBe(first);
+});
+
+test('projects explicit Kiro metadata with stable, client-scoped conversation identifiers', async () => {
+    const { value, adapter } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
+    const body = {
+        model, messages: [{ role: 'user', content: 'hello' }],
+        metadata: { session_id: 'demo-branch', 'kiro:root_conversation_id': 'demo-root',
+            'kiro:mode_identifier': 'quick-spec', 'kiro:agent_continuation_id': 'demo-continuation' }
+    };
+    const session = createKiroSessionContext(body, 'client-a');
+    const secondClient = createKiroSessionContext(body, 'client-b');
+    expect(secondClient.rootConversationId).not.toBe(session.rootConversationId);
+    expect(secondClient.agentContinuationId).not.toBe(session.agentContinuationId);
+    expect(session.rootConversationId).toBe(createKiroSessionContext({ session_id: 'demo-root' }, 'client-a').conversationId);
+
+    await value.generateContent(model, body, { kiroSession: session });
+    const metadata = JSON.parse(adapter.mock.lastCall[0].data).metadata;
+    expect(metadata).toEqual({ 'kiro:agent_mode': 'default-v2', 'kiro:conversation_id': session.conversationId,
+        'kiro:root_conversation_id': session.rootConversationId, 'kiro:mode_identifier': 'quick-spec',
+        'kiro:agent_task_type': 'spectask', 'kiro:agent_continuation_id': session.agentContinuationId });
+
+    const legacy = await value.buildCodewhispererRequest(body.messages, model, null, null, null, null, null,
+        body, { kiroSession: session, kiroCreateResponse: false });
+    expect(legacy).not.toHaveProperty('metadata');
+    expect(legacy.conversationState).toMatchObject({ conversationId: session.conversationId, agentTaskType: 'vibe' });
+    expect(legacy.conversationState).not.toHaveProperty('rootConversationId');
+    expect(legacy.conversationState).not.toHaveProperty('agentContinuationId');
+});
+
+test('only enables content collection for CreateResponse when explicitly configured', () => {
+    const { value } = backend(completed);
+    const optout = createResponse => value._buildGenerationHttpRequest(model, { origin: 'AI_EDITOR' }, 0, 1,
+        createResponse).headers['x-amzn-codewhisperer-optout'];
+    expect(optout(true)).toBe('true');
+    expect(optout(false)).toBe('false');
+    value.config.KIRO_CONTENT_COLLECTION_ENABLED = true;
+    expect(optout(true)).toBe('false');
+    expect(optout(false)).toBe('false');
 });
 
 test('does not replay a different unsupported parameter or an in-stream failure', async () => {

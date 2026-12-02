@@ -2,6 +2,9 @@ import { StringDecoder } from 'node:string_decoder';
 import { kiroIntegrityError, normalizeKiroStopReason } from './kiro-event-stream.js';
 import { isKiroReasoningExtraction } from './kiro-response-metadata.js';
 
+// Kiro inserts this between consecutive user turns, including the leading prompt turn.
+const MISSING_ASSISTANT_TURN = '(No assistant response was recorded for the preceding turn. This placeholder was inserted automatically to preserve message alternation — it is not a reply the assistant produced.)';
+
 export function buildKiroCreateResponseBody(request, placeholderToolName) {
     const { conversationState: state, additionalModelRequestFields: fields } = request;
     const current = state.currentMessage.userInputMessage;
@@ -48,7 +51,14 @@ export function buildKiroCreateResponseBody(request, placeholderToolName) {
         stream: true,
         origin: 'AI_EDITOR',
         ...(request.profileArn && { profileArn: request.profileArn }),
-        metadata: { 'kiro:agent_mode': 'default-v2', 'kiro:conversation_id': state.conversationId },
+        metadata: {
+            'kiro:agent_mode': 'default-v2',
+            'kiro:conversation_id': state.conversationId,
+            'kiro:root_conversation_id': state.rootConversationId ?? state.conversationId,
+            ...(request.modeIdentifier && { 'kiro:mode_identifier': request.modeIdentifier }),
+            ...(state.agentTaskType === 'spectask' && { 'kiro:agent_task_type': state.agentTaskType }),
+            ...(state.agentContinuationId && { 'kiro:agent_continuation_id': state.agentContinuationId })
+        },
         ...(Object.values(reasoning).some(value => value !== undefined) && {
             reasoning: Object.fromEntries(Object.entries(reasoning).filter(([, value]) => value !== undefined))
         })
@@ -58,14 +68,9 @@ export function buildKiroCreateResponseBody(request, placeholderToolName) {
 // Match the editor's prompt placement when its system field is disabled.
 export function placeCreateResponseInstructionsInInput(request) {
     const { instructions, input, ...fields } = request;
-    const [first, ...rest] = input;
-    if (first?.role !== 'user') {
-        return { ...fields, input: [{ role: 'user', content: instructions }, ...input] };
-    }
-    const content = typeof first.content === 'string'
-        ? `${instructions}\n\n${first.content}`
-        : [{ type: 'input_text', text: instructions }, ...first.content];
-    return { ...fields, input: [{ ...first, content }, ...rest] };
+    const prefix = [{ role: 'user', content: instructions }];
+    if (input[0]?.role === 'user') prefix.push({ role: 'assistant', content: MISSING_ASSISTANT_TURN });
+    return { ...fields, input: [...prefix, ...input] };
 }
 
 export function isCreateResponseInstructionsDisabled(body) {

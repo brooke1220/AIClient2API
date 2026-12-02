@@ -14,7 +14,7 @@ import { KiroApiService } from '../src/providers/claude/claude-kiro.js';
 import KiroSidecar, { getKiroSidecar, getKiroSidecarTargetOrigins } from '../src/utils/kiro-sidecar.js';
 import logger from '../src/utils/logger.js';
 import { createFixture, binary, freePort, waitFor, readBody, localRequest, listen } from './helpers/kiro-sidecar-fixture.js';
-import { service, collect, frame, text, request, model, systemFieldFeatureKey } from './helpers/kiro-safety-fixtures.js';
+import { service, collect, frame, text, request, model, systemFieldFeatureKey, missingAssistantTurn } from './helpers/kiro-safety-fixtures.js';
 
 let fixture, sidecar;
 const managers = new Set();
@@ -113,12 +113,16 @@ test('direct and Rust sidecar transports send CreateResponse headers and read SS
         expect(forwarded.url).toBe('/v1/responses');
         expect(forwarded.headers).toMatchObject({
             'content-type': 'application/json', accept: 'text/event-stream',
-            'x-amzn-kiro-origin': 'AI_EDITOR', 'x-amzn-kiro-profile': 'arn:aws:codewhisperer:us-east-1:123456789012:profile/mock'
+            'x-amzn-kiro-origin': 'AI_EDITOR', 'x-amzn-kiro-profile': 'arn:aws:codewhisperer:us-east-1:123456789012:profile/mock',
+            'x-amzn-codewhisperer-optout': 'true', 'user-agent': 'AIClient2API'
         });
         expect(forwarded.headers['x-amz-target']).toBeUndefined();
         const body = JSON.parse(forwarded.body.toString());
         expect(body).not.toHaveProperty('instructions');
-        expect(body).toMatchObject({ stream: true, input: [{ role: 'user', content: 'system context\n\nhello' }] });
+        expect(body).toMatchObject({ stream: true, metadata: { 'kiro:root_conversation_id': body.metadata['kiro:conversation_id'] }, input: [
+            { role: 'user', content: 'system context' }, { role: 'assistant', content: missingAssistantTurn },
+            { role: 'user', content: 'hello' }
+        ] });
     }
 });
 
@@ -158,7 +162,10 @@ test('retries an HTTP 400 for disabled CreateResponse instructions through direc
         const retry = JSON.parse(fixture.requests[index + 1].body);
         expect(initial.instructions).toBe('system context');
         expect(retry).not.toHaveProperty('instructions');
-        expect(retry.input).toEqual([{ role: 'user', content: 'system context\n\nhello' }]);
+        expect(retry.input).toEqual([
+            { role: 'user', content: 'system context' }, { role: 'assistant', content: missingAssistantTurn }, ...initial.input
+        ]);
+        expect(retry.metadata).toEqual(initial.metadata);
     }
 });
 

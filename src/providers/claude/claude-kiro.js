@@ -980,7 +980,7 @@ export class KiroApiService {
                     Authorization: headers.Authorization,
                     tokentype: headers.tokentype,
                     'x-amzn-kiro-origin': requestData.origin,
-                    'x-amzn-codewhisperer-optout': headers['x-amzn-codewhisperer-optout'],
+                    'x-amzn-codewhisperer-optout': this.config.KIRO_CONTENT_COLLECTION_ENABLED === true ? 'false' : 'true',
                     ...(requestData.profileArn && { 'x-amzn-kiro-profile': requestData.profileArn }),
                     'x-amz-target': null,
                     'x-amz-user-agent': null,
@@ -1657,7 +1657,9 @@ async saveCredentialsToFile(filePath, newData) {
         // Preserve the client's instructions; identity text is explicitly opt-in.
         let systemPrompt = appendKiroPromptAdditions(flattenKiroSystemPrompt(inSystemPrompt), [getKiroIdentityPrompt(this.config)]);
         const codewhispererModel = resolveKiroModel(model, this.config);
-        const additionalModelRequestFields = buildKiroAdditionalModelRequestFields(codewhispererModel, thinking, outputConfig, reasoningEffort);
+        const additionalModelRequestFields = buildKiroAdditionalModelRequestFields(
+            codewhispererModel, thinking, outputConfig, reasoningEffort, { createResponse }
+        );
 
         const processedMessages = messages.map(message => ({
             ...message,
@@ -2027,6 +2029,13 @@ async saveCredentialsToFile(filePath, newData) {
                 currentMessage: {} // Will be populated as userInputMessage
             }
         };
+        if (createResponse && session) {
+            const { rootConversationId, agentContinuationId, agentTaskType, modeIdentifier } = session;
+            if (rootConversationId) request.conversationState.rootConversationId = rootConversationId;
+            if (agentContinuationId) request.conversationState.agentContinuationId = agentContinuationId;
+            if (agentTaskType) request.conversationState.agentTaskType = agentTaskType;
+            if (modeIdentifier) request.modeIdentifier = modeIdentifier;
+        }
         
         // 只有当 history 非空时才添加（API 可能不接受空数组）
         if (history.length > 0) {

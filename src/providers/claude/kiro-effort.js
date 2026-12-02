@@ -65,7 +65,7 @@ export function resolveKiroRequestedEffort(thinking, outputConfig = null, reason
  * models must omit additionalModelRequestFields entirely; Kiro does not ignore
  * unknown fields.
  */
-export function buildKiroAdditionalModelRequestFields(model, thinking, outputConfig = null, reasoningEffort = null) {
+export function buildKiroAdditionalModelRequestFields(model, thinking, outputConfig = null, reasoningEffort = null, { createResponse = false } = {}) {
     const normalizedModel = normalizeModel(model);
     if (GPT_EFFORT_MODELS.has(normalizedModel)) {
         // Keep the pre-existing GPT behavior; the new thinking.effort fallback
@@ -97,11 +97,14 @@ export function buildKiroAdditionalModelRequestFields(model, thinking, outputCon
         effort = 'medium';
     }
 
-    // Kiro accepts disabled with xhigh/max, so unlike Kiro IDE the effort is not capped.
     let nativeThinking = '';
     if (CLAUDE_THINKING_TOGGLE_MODELS.has(normalizedModel)) {
         if (thinkingActive) nativeThinking = 'adaptive';
         else if (thinkingType === 'disabled') nativeThinking = 'disabled';
+    }
+    // CreateResponse follows the editor's effort limit when native thinking is off.
+    if (createResponse && nativeThinking === 'disabled' && (effort === 'xhigh' || effort === 'max')) {
+        effort = fallbackEffort('xhigh', supportedLevels);
     }
 
     const fields = {};

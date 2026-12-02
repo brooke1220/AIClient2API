@@ -48,7 +48,7 @@ describe('Kiro Claude effort mapping preserves every supported request source', 
     test('an independently explicit output setting is still supported with thinking disabled', () => {
         expect(fields({ type: 'disabled', effort: 'high' }, { effort: 'low' })).toEqual({ output_config: { effort: 'low' }, thinking: { type: 'disabled' } });
     });
-    test('disabled thinking does not cap an explicit xhigh or max effort', () => {
+    test('legacy requests keep explicit xhigh or max effort with thinking disabled', () => {
         expect(fields({ type: 'disabled' }, { effort: 'max' })).toEqual({ output_config: { effort: 'max' }, thinking: { type: 'disabled' } });
         expect(fields({ type: 'disabled' }, { effort: 'xhigh' }, null, 'claude-opus-5')).toEqual({ output_config: { effort: 'xhigh' }, thinking: { type: 'disabled' } });
     });
