@@ -165,6 +165,7 @@
     </td>
   </tr>
 -->
+  <!-- AxisNow 赞助信息
   <tr>
     <td width="25%" align="center" valign="middle">
       <a href="https://www.axisnow.io/zh">
@@ -175,7 +176,8 @@
       <a href="https://www.axisnow.io/zh">AxisNow</a> 保护并加速网站与 API，兼顾中国大陆及全球的访问体验，并通过客户端 SDK，将加速与安全能力延伸至原生/移动 App — <strong>自建私有部署 CDN｜订阅式高防 CDN｜自主可控、灵活组合的 CDN 网络。</strong>
     </td>
   </tr>
-  <!-- APIMart 赞助信息（暂时隐藏）
+  -->
+  <!-- APIMart 赞助信息
   <tr>
     <td width="25%" align="center" valign="middle">
       <a href="https://go.apimart.ai/gh-aiclient2api">
@@ -197,7 +199,21 @@
       <strong>RUNNINGHUB API</strong> — 通过 API 访问 400+ 顶尖 AI 模型（Seedance、Kling、MiniMax、Nano Banana、Veo 等），享受极具竞争力的超低价格。<br>
       <code>高并发支持</code> <code>免费 API 测试</code> <code>端到端加密</code> · <a href="https://www.runninghub.ai/call-api?source=github"><strong>👉 免费测试 API（Test the API for Free）</strong></a><br>
       以极具竞争力的底价获取全功能 Seedance API 接入！在线工具Seedance2.5 720p低至 0.15元/秒，最高降低 60-80% 成本！<br>
-      <small style="color: #666;">如需 RunningHub 折扣及免费试用，请联系：<a href="mailto:zhenyuedong@haima.me">zhenyuedong@haima.me</a>。</small>
+      <small style="color: #666;">如需 RunningHub 折扣及免费试用，请联系：<a href="mailto:zhenyuedong@haima.me">zhenyuedong@haima.me</a>。</small><br>
+      <a href="https://www.runninghub.ai?inviteCode=ldxvnetd">通过 AIClient2API 邀请链接注册 RunningHub</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="25%" align="center" valign="middle">
+      <a href="https://metaso.cn/minimax-h3/?s=AIClient2API">
+        <img src="static/mita.png" alt="秘塔科技" width="180">
+      </a>
+    </td>
+    <td width="75%" align="left" valign="middle">
+      <strong>MiniMax H3 视频生成 API｜秘塔科技</strong><br>
+      秘塔科技提供高性价比的 MiniMax H3 视频生成服务，由 8,000 张 GPU 支撑。768P 低至 <strong>0.01 元/秒</strong>，1080P 低至 <strong>0.016 元/秒</strong>。<br>
+      支持直出 30 秒视频、兼容 OpenAI 协议和 ComfyUI，比本地部署还便宜。<br>
+      🎁 通过 <a href="https://metaso.cn/minimax-h3/?s=AIClient2API">AIClient2API 专属链接注册</a>，即可领取赠送额度及专属优惠。
     </td>
   </tr>
   <tr>

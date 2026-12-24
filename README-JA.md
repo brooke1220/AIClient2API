@@ -165,6 +165,7 @@
     </td>
   </tr>
 -->
+  <!-- AxisNow sponsorship
   <tr>
     <td width="25%" align="center" valign="middle">
       <a href="https://www.axisnow.io">
@@ -175,7 +176,8 @@
       <a href="https://www.axisnow.io">AxisNow</a> は、中国本土と世界各地のアクセス体験を両立しながら、Web サイトや API を保護・高速化します。さらにクライアント SDK を通じて、高速化とセキュリティ機能をネイティブ／モバイルアプリにも拡張します — <strong>セルフホスト型プライベート CDN｜サブスクリプション型 DDoS 防御 CDN｜自主管理でき、柔軟に組み合わせ可能な CDN ネットワーク。</strong>
     </td>
   </tr>
-  <!-- APIMart sponsorship (temporarily hidden)
+  -->
+  <!-- APIMart sponsorship
   <tr>
     <td width="25%" align="center" valign="middle">
       <a href="https://go.apimart.ai/gh-aiclient2api">
@@ -197,7 +199,21 @@
       <strong>RUNNINGHUB API</strong> — API 経由で 400 以上の最先端 AI モデル（Seedance、Kling、MiniMax、Nano Banana、Veo など）に非常に競争力のある価格でアクセス。<br>
       <code>高並行処理対応</code> <code>無料 API テスト</code> <code>エンドツーエンド暗号化</code> · <a href="https://www.runninghub.ai/call-api?source=github"><strong>👉 無料で API をテスト（Test the API for Free）</strong></a><br>
       底値で強力な Seedance API を手に入れましょう！オンラインツール Seedance 2.5 720p は 0.15元/秒から、コストを 60〜80% 削減！<br>
-      <small style="color: #666;">RunningHub の割引や無料トライアルについては、<a href="mailto:zhenyuedong@haima.me">zhenyuedong@haima.me</a> までお問い合わせください。</small>
+      <small style="color: #666;">RunningHub の割引や無料トライアルについては、<a href="mailto:zhenyuedong@haima.me">zhenyuedong@haima.me</a> までお問い合わせください。</small><br>
+      <a href="https://www.runninghub.ai?inviteCode=ldxvnetd">AIClient2API の招待リンクから RunningHub に登録</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="25%" align="center" valign="middle">
+      <a href="https://metaso.cn/minimax-h3/?s=AIClient2API">
+        <img src="static/mita.png" alt="秘塔科技（Metaso）" width="180">
+      </a>
+    </td>
+    <td width="75%" align="left" valign="middle">
+      <strong>MiniMax H3 動画生成 API｜秘塔科技（Metaso）</strong><br>
+      秘塔科技は、8,000 基の GPU を活用した低価格の MiniMax H3 動画生成サービスを提供しています。768p は <strong>0.01 元/秒</strong>から、1080p は <strong>0.016 元/秒</strong>から利用できます。<br>
+      30 秒の動画を直接生成でき、OpenAI 互換 API と ComfyUI に対応。ローカルで運用するよりも低コストです。<br>
+      🎁 <a href="https://metaso.cn/minimax-h3/?s=AIClient2API">AIClient2API 専用リンクから登録</a>すると、無料クレジットと限定割引を受け取れます。
     </td>
   </tr>
   <tr>
