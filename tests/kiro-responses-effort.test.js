@@ -37,13 +37,15 @@ describe.each([false, true])('Responses effort through protocol dispatch and Kir
         ]),
         ...['low', 'medium', 'high', 'xhigh', 'max'].map(effort => [
             'claude-opus-5-5', effort, effort, false
+        ]),
+        ...['low', 'medium', 'high', 'xhigh', 'max'].map(effort => [
+            'grok-4.7', effort, effort, false
         ])
     ])('%s preserves %s as wire effort %s', async (model, effort, expected, hasToggle) => {
         const payload = await send(request(model, effort), stream);
-        expect(payload.additionalModelRequestFields).toEqual({
-            output_config: { effort: expected },
-            ...(hasToggle ? { thinking: { type: 'adaptive' } } : {})
-        });
+        expect(payload.additionalModelRequestFields).toEqual(model === 'grok-4.7'
+            ? { reasoning: { effort: expected } }
+            : { output_config: { effort: expected }, ...(hasToggle ? { thinking: { type: 'adaptive' } } : {}) });
         expect(currentContent(payload)).toBe('hello');
     });
 

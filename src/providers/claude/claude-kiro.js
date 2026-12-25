@@ -1,7 +1,7 @@
 import { buildCreateResponseReasoningItems, buildKiroCreateResponseBody, isCreateResponseInstructionsDisabled,
     KiroCreateResponseStream, placeCreateResponseInstructionsInInput } from './kiro-create-response.js';
 import { KiroModelCache, kiroModelCapabilityScope } from './kiro-model-cache.js';
-import { readKiroTokenUsage, readKiroMetering, readKiroRefusalDetails, isKiroReasoningExtraction } from './kiro-response-metadata.js';
+import { readKiroTokenUsage, readKiroMetering, readKiroRefusalDetails, isKiroReasoningExtraction, kiroRefusalLogCategory } from './kiro-response-metadata.js';
 import { applyKiroErrorPolicy, kiroErrorReason, kiroThrottleLogDetail } from './kiro-error-policy.js';
 import { normalizeKiroImages } from './kiro-images.js';
 import { createKiroSessionContext } from './kiro-session.js';
@@ -73,6 +73,7 @@ const FEATURE_CONFIG_CLIENT_VERSION = JSON.parse(readFileSync(new URL('../../../
 const SYSTEM_FIELD_FEATURE_KEY = crypto.createHash('sha256')
     .update('kiro-feature-config-key-salt-3e9b1d7a').update('system_field_injection').digest('hex');
 const FEATURE_CONFIG_TTL_MS = 15 * 60 * 1000;
+const FEATURE_CONFIG_REFRESH_AHEAD_MS = 60 * 1000;
 const FEATURE_CONFIG_BACKOFF_MS = 60 * 1000;
 const FEATURE_CONFIG_TIMEOUT_MS = 5000;
 
@@ -276,6 +277,8 @@ const MODEL_CONTEXT_TOKENS = {
     "gpt-5.6-sol": 986000,
     "gpt-5.6-terra": 986000,
     "gpt-5.6-luna": 986000,
+    // Local model-spec value; Kiro's upstream context limit has not been verified.
+    "grok-4.7": 500000,
     "claude-opus-5-5": 1000000,
     "claude-sonnet-5-5": 1000000,
     "claude-sonnet-5": 1000000,
@@ -864,31 +867,39 @@ export class KiroApiService {
             this.identityProvider, this.region, this.profileArn, requestData.profileArn, requestData.origin, axiosConfig.url]);
     }
 
-    async _resolveCreateResponseInstructions(axiosConfig, requestData, options, signal) {
+    _prefetchCreateResponseInstructions(axiosConfig, requestData, options, trace) {
         if (!options.kiroCreateResponse || !requestData.instructions || !this.accessToken || this._isApiKeyAuth()
             || (this.profileArn || undefined) !== requestData.profileArn) return null;
 
-        signal?.throwIfAborted();
+        options.signal?.throwIfAborted();
+        const started = performance.now();
         const scope = this._createResponseInstructionsScope(axiosConfig, requestData);
         let state = this._kiroCreateResponseInstructions;
         if (state?.scope !== scope) {
-            state = { scope, enabled: false, rejected: false, expiresAt: 0, pending: null };
+            state = { scope, enabled: false, rejected: false, expiresAt: 0, retryAt: 0, pending: null };
             this._kiroCreateResponseInstructions = state;
         }
-        if (state.rejected || state.expiresAt > Date.now()) return state;
-        if (!state.pending) {
+        const now = Date.now();
+        const status = state.rejected ? 'rejected' : state.pending ? 'pending' : state.retryAt > now ? 'backoff'
+            : state.expiresAt > now + FEATURE_CONFIG_REFRESH_AHEAD_MS ? 'hit'
+            : state.expiresAt > now ? 'refresh' : 'miss';
+        if (status === 'miss' || status === 'refresh') {
+            // A shared lookup owns its deadline. Generation can use a result that
+            // arrives while queued, but never waits for the feature endpoint.
             state.pending = this._fetchCreateResponseInstructionsFlag(axiosConfig, requestData)
                 .then(enabled => {
                     state.enabled = enabled;
                     state.expiresAt = Date.now() + FEATURE_CONFIG_TTL_MS;
+                    state.retryAt = 0;
+                    trace?.featureResult(enabled ? 'enabled' : 'disabled', started);
                 }, () => {
-                    state.enabled = false;
-                    state.expiresAt = Date.now() + FEATURE_CONFIG_BACKOFF_MS;
-                    logger.debug('[Kiro] Feature configuration unavailable; using instructions in input');
+                    state.retryAt = Date.now() + FEATURE_CONFIG_BACKOFF_MS;
+                    trace?.featureResult('unavailable', started);
+                    logger.debug('[Kiro] Feature configuration unavailable, backing off');
                 })
                 .finally(() => { state.pending = null; });
         }
-        await waitForKiroOperation(state.pending, signal);
+        trace?.featureCheck(status, started);
         return state;
     }
 
@@ -929,7 +940,7 @@ export class KiroApiService {
         const withoutInstructions = () => guardKiroPayload(placeCreateResponseInstructionsInInput(requestData), this.config);
         const isCurrent = () => instructions && instructions === this._kiroCreateResponseInstructions
             && instructions.scope === this._createResponseInstructionsScope(axiosConfig, requestData);
-        if (!isCurrent() || !instructions.enabled || instructions.rejected) {
+        if (!isCurrent() || !instructions.enabled || instructions.rejected || instructions.expiresAt <= Date.now()) {
             return dispatch(withoutInstructions(), true);
         }
 
@@ -1044,7 +1055,7 @@ export class KiroApiService {
         // after transport setup, immediately before accounting and dispatch.
         const businessRequest = { url: routedConfig.url, data: routedConfig.data };
         const prepareCache = () => {
-            if (options.kiroCacheAccounting && !options.kiroCreateResponse) options.kiroCacheAccounting.attempt = prepareKiroCacheAttempt(
+            if (options.kiroCacheAccounting) options.kiroCacheAccounting.attempt = prepareKiroCacheAttempt(
                 this, businessRequest, requestData._kiroCacheSourceInfo, options.kiroSession?.key);
         };
 
@@ -1647,7 +1658,7 @@ async saveCredentialsToFile(filePath, newData) {
         const session = requestOptions.kiroSession || createKiroSessionContext({ ...generationParams, messages, system: inSystemPrompt });
         const conversationId = session?.conversationId || uuidv4();
         const createResponse = requestOptions.kiroCreateResponse === true;
-        const cacheSources = (createResponse || kiroCacheMode(this.config) === 'off') ? null : [];
+        const cacheSources = kiroCacheMode(this.config) === 'off' ? null : [];
         const rememberCacheSource = (wire, content, withSystem = false) => cacheSources?.push({
             wire, content, system: withSystem ? inSystemPrompt : undefined,
             systemPrefixLength: withSystem && systemPrompt ? systemPrompt.length
@@ -2085,13 +2096,13 @@ async saveCredentialsToFile(filePath, newData) {
         if (inference && !createResponse) request.inferenceConfig = inference;
         if (instructions) request.instructions = instructions;
         await normalizeKiroImages(request, this.config, requestOptions.signal);
+        const normalized = guardKiroPayload(request, this.config);
         const cacheSourceInfo = cacheSources ? captureKiroCacheSources(cacheSources, {
             messages, tools, system: inSystemPrompt, cache_control: generationParams.cache_control
-        }) : null;
+        }, { byReference: createResponse && normalized === request }) : null;
         if (cacheSourceInfo) cacheSourceInfo.sessionKey = session?.key;
-        const normalized = guardKiroPayload(request, this.config);
         const guarded = createResponse
-            ? guardKiroPayload(buildKiroCreateResponseBody(normalized, KIRO_PLACEHOLDER_TOOL_NAME), this.config)
+            ? guardKiroPayload(buildKiroCreateResponseBody(normalized, KIRO_PLACEHOLDER_TOOL_NAME, cacheSourceInfo), this.config)
             : normalized;
         const imageStats = getKiroImagePayloadStats(normalized);
         if (imageStats.imageCount > 0) {
@@ -2328,7 +2339,7 @@ async saveCredentialsToFile(filePath, newData) {
                 ...this._buildGenerationHttpRequest(model, requestData, retryCount, maxRetries, requestOptions.kiroCreateResponse),
                 responseType: 'arraybuffer'
             };
-            const instructions = await this._resolveCreateResponseInstructions(axiosConfig, requestData, requestOptions);
+            const instructions = this._prefetchCreateResponseInstructions(axiosConfig, requestData, requestOptions);
             await kiroAccountBudget.reserve(kiroBudgetKey(this), this.config, undefined,
                 () => waitForKiroRequestSlot(this.config));
             const response = await this._requestGeneration(axiosConfig, requestData, requestOptions, instructions);
@@ -2937,7 +2948,7 @@ async saveCredentialsToFile(filePath, newData) {
                 timeout: 0,
                 signal: transport.signal
             };
-            const instructions = await this._resolveCreateResponseInstructions(axiosConfig, requestData, options, signal);
+            const instructions = this._prefetchCreateResponseInstructions(axiosConfig, requestData, options, trace);
             const queuedAt = performance.now();
             await kiroAccountBudget.reserve(kiroBudgetKey(this), this.config, signal,
                 () => waitForKiroRequestSlot(this.config, signal));
@@ -2955,6 +2966,7 @@ async saveCredentialsToFile(filePath, newData) {
                 }
             }
             const upstreamStartedAt = performance.now();
+            trace?.dispatch(queuedAt, upstreamStartedAt);
             options.allowKiroSidecar = true;
             const bindSession = getProviderPoolManager()?.captureKiroSessionBinding?.(
                 this.config.MODEL_PROVIDER || MODEL_PROVIDER.KIRO_API, this.uuid, options.kiroSession?.key);
@@ -2996,8 +3008,7 @@ async saveCredentialsToFile(filePath, newData) {
                     signal?.throwIfAborted();
                     const stopReason = event.type === 'metadata' ? getKiroMetadataStopReason(event.data) : null;
                     if (stopReason === 'refusal') {
-                        if (readKiroRefusalDetails(event.data).category === 'reasoning_extraction') refusalCategory = 'reasoning_extraction';
-                        else refusalCategory ??= 'other';
+                        refusalCategory = kiroRefusalLogCategory(event.data, refusalCategory);
                     }
                     if (refusalCategory && !['metadata', 'usage', 'metering', 'contextUsage', 'tokenUsage'].includes(event.type)) continue;
                     if (event.type === 'invalidState') {
@@ -3264,6 +3275,7 @@ async saveCredentialsToFile(filePath, newData) {
         const authStartedAt = performance.now();
         await waitForKiroOperation(this._prepareAccessTokenForRequest('generateContentStream', options), signal);
         signal?.throwIfAborted();
+        if (!options.kiroHealthCheck) this._scheduleCredentialRefresh();
         const authFinishedAt = performance.now();
         
         const finalModel = resolveKiroModel(model, this.config);
@@ -4439,6 +4451,40 @@ async saveCredentialsToFile(filePath, newData) {
             const operation = pool?.requestKiroCredentialRefresh?.(providerType, { uuid: this.uuid });
             if (operation === undefined) this.triggerBackgroundRefresh();
         }
+    }
+
+    // Arm once per credential used for generation. A refresh alone never arms
+    // another timer, so an idle account doesn't keep renewing indefinitely.
+    _scheduleCredentialRefresh() {
+        if (this._retired || !this.refreshToken || this._isApiKeyAuth() || !this.expiresAt) return;
+        const expiresAt = this.expiresAt;
+        if (this._scheduledRefresh?.expiresAt === expiresAt) return;
+        clearTimeout(this._scheduledRefresh?.timer);
+        this._scheduledRefresh = null;
+        const delay = new Date(expiresAt).getTime() - getKiroRefreshAheadMs(this.config) - Date.now();
+        // Inside the window, _prepareAccessTokenForRequest already queued it.
+        if (!(delay > 0 && delay <= 2147483647)) return;
+        const timer = setTimeout(() => {
+            this._scheduledRefresh = null;
+            if (this._retired || this.expiresAt !== expiresAt || this._isApiKeyAuth() || this._tokenRefreshPromise) return;
+            const pool = getProviderPoolManager();
+            if (pool && this.uuid) {
+                const type = this.config.MODEL_PROVIDER || MODEL_PROVIDER.KIRO_API;
+                try { pool.assertProviderAvailable(type, this.uuid); }
+                catch { return; }
+                pool.requestKiroCredentialRefresh(type, { uuid: this.uuid });
+            } else {
+                this.triggerBackgroundRefresh();
+            }
+        }, delay);
+        timer.unref();
+        this._scheduledRefresh = { expiresAt, timer };
+    }
+
+    dispose() {
+        this._retired = true;
+        clearTimeout(this._scheduledRefresh?.timer);
+        this._scheduledRefresh = null;
     }
 
     /**

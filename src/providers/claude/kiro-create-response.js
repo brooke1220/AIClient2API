@@ -5,10 +5,13 @@ import { isKiroReasoningExtraction } from './kiro-response-metadata.js';
 // Kiro inserts this between consecutive user turns, including the leading prompt turn.
 const MISSING_ASSISTANT_TURN = '(No assistant response was recorded for the preceding turn. This placeholder was inserted automatically to preserve message alternation — it is not a reply the assistant produced.)';
 
-export function buildKiroCreateResponseBody(request, placeholderToolName) {
+export function buildKiroCreateResponseBody(request, placeholderToolName, cacheSourceInfo) {
     const { conversationState: state, additionalModelRequestFields: fields } = request;
     const current = state.currentMessage.userInputMessage;
     const input = [];
+    // One turn can expand to several input items. Keep its original block
+    // boundaries out of the wire body, including for a tool-only current turn.
+    if (cacheSourceInfo) cacheSourceInfo.turns = [];
     for (const entry of [...(state.history || []), state.currentMessage]) {
         if (entry.userInputMessage) {
             const { content, images, userInputMessageContext: context } = entry.userInputMessage;
@@ -33,6 +36,10 @@ export function buildKiroCreateResponseBody(request, placeholderToolName) {
                 input.push({ type: 'function_call', call_id: tool.toolUseId, name: tool.name,
                     arguments: typeof tool.input === 'string' ? tool.input : JSON.stringify(tool.input ?? {}) });
             }
+        }
+        if (cacheSourceInfo) {
+            const source = cacheSourceInfo.sourceFor(entry.userInputMessage || entry.assistantResponseMessage);
+            cacheSourceInfo.turns.push({ end: input.length, content: source?.content });
         }
     }
 
@@ -70,7 +77,11 @@ export function placeCreateResponseInstructionsInInput(request) {
     const { instructions, input, ...fields } = request;
     const prefix = [{ role: 'user', content: instructions }];
     if (input[0]?.role === 'user') prefix.push({ role: 'assistant', content: MISSING_ASSISTANT_TURN });
-    return { ...fields, input: [...prefix, ...input] };
+    const compatible = { ...fields, input: [...prefix, ...input] };
+    if (request._kiroCacheSourceInfo) Object.defineProperty(compatible, '_kiroCacheSourceInfo', {
+        value: { ...request._kiroCacheSourceInfo, prefixLength: prefix.length }
+    });
+    return compatible;
 }
 
 export function isCreateResponseInstructionsDisabled(body) {
@@ -117,14 +128,16 @@ function streamError(details) {
 
 function readUsage(usage) {
     const count = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-    const cached = count(usage?.input_tokens_details?.cached_tokens);
-    const written = count(usage?.input_tokens_details?.cache_creation_tokens);
     const inputTokens = count(usage?.input_tokens);
+    // Responses input_tokens is inclusive. Leave the uncached component
+    // unknown until the final split, even when just one cache field is missing.
     return {
-        uncachedInputTokens: inputTokens === undefined ? undefined : Math.max(0, inputTokens - (cached ?? 0) - (written ?? 0)),
-        outputTokens: count(usage?.output_tokens),
-        cacheReadInputTokens: cached,
-        cacheWriteInputTokens: written
+        ...(inputTokens !== undefined && { usage: { inputTokens } }),
+        tokenUsage: {
+            outputTokens: count(usage?.output_tokens),
+            cacheReadInputTokens: count(usage?.input_tokens_details?.cached_tokens),
+            cacheWriteInputTokens: count(usage?.input_tokens_details?.cache_creation_tokens)
+        }
     };
 }
 
@@ -227,7 +240,7 @@ export class KiroCreateResponseStream {
             }
             yield { type: 'metadata', data: { stopReason,
                 ...(stopReason === 'refusal' && { stopDetails: { type: 'refusal', category: refusalCategory ?? reason } }),
-                tokenUsage: readUsage(response?.usage) } };
+                ...readUsage(response?.usage) } };
             const contextUsagePercentage = response?.usage?.['kiro:context_usage_percentage'];
             if (Number.isFinite(contextUsagePercentage)) yield { type: 'contextUsage', data: { contextUsagePercentage } };
             const credits = response?.usage?.['kiro:credits'];

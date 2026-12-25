@@ -416,6 +416,10 @@ export class KiroApiServiceAdapter extends ApiServiceAdapter {
         return this.kiroApiService.isExpiryDateNear();
     }
 
+    dispose() {
+        this.kiroApiService.dispose();
+    }
+
     /**
      * 获取用量限制信息
      * @returns {Promise<Object>} 用量限制信息

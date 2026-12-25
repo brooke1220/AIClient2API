@@ -59,6 +59,58 @@ beforeEach(() => {
 });
 
 describe('proactive Kiro credential refresh', () => {
+    afterEach(() => jest.useRealTimers());
+
+    test('an active account renews once when idle, without pausing the next generation or arming a loop', async () => {
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'performance'] });
+        const manager = pool();
+        const pending = deferred();
+        const refresh = refreshAdapter(pending);
+        const value = backend(manager, 20);
+        value.refreshToken = 'mock-refresh';
+        value.config.KIRO_REFRESH_AHEAD_MINUTES = 5;
+        await value.generateContent(model, request());
+        await value.generateContent(model, request());
+        expect(jest.getTimerCount()).toBe(1);
+        expect(value._scheduledRefresh.timer.hasRef()).toBe(false);
+        await jest.advanceTimersByTimeAsync(15 * 60000 - 1);
+        expect(refresh).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(refresh).toHaveBeenCalledTimes(1);
+        expect(manager.providerStatus[TYPE][0].config.needsRefresh).toBe(false);
+        expect((await value.generateContent(model, request())).content[0].text).toBe('answer');
+        expect(refresh).toHaveBeenCalledTimes(1);
+        value.expiresAt = new Date(Date.now() + 3600000).toISOString();
+        pending.resolve(true);
+        await tick();
+        await jest.advanceTimersByTimeAsync(2 * 3600000);
+        expect(refresh).toHaveBeenCalledTimes(1);
+        expect(jest.getTimerCount()).toBe(0);
+    });
+
+    test.each(['disabled', 'suspended', 'rotated', 'retired', 'health check', 'API key'])(
+        'an idle refresh skips a %s account or request', async state => {
+            jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'performance'] });
+            const manager = pool();
+            const refresh = refreshAdapter(deferred());
+            const value = backend(manager, 20);
+            value.refreshToken = 'mock-refresh';
+            if (state === 'API key') value.accessToken = 'ksk_mock';
+            await value.generateContent(model, request(), { kiroHealthCheck: state === 'health check' });
+            const config = manager.providerStatus[TYPE][0].config;
+            if (state === 'disabled') config.isDisabled = true;
+            if (state === 'suspended') config.kiroAccountSuspended = true;
+            if (state === 'rotated') value.expiresAt = new Date(Date.now() + 3600000).toISOString();
+            if (state === 'retired') {
+                value.dispose();
+                expect(jest.getTimerCount()).toBe(0);
+                value._scheduleCredentialRefresh();
+            }
+            await jest.advanceTimersByTimeAsync(10 * 60000);
+            expect(refresh).not.toHaveBeenCalled();
+            expect(jest.getTimerCount()).toBe(0);
+        });
+
     test('a near-expiry stream reaches upstream while its single background refresh is pending', async () => {
         const manager = pool();
         const pending = deferred();

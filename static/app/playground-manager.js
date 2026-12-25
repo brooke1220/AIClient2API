@@ -460,6 +460,13 @@ async function imageResponse(provider, model, prompt, files, bubble, interfaceTy
     }
 }
 
+function appendFilterNotice(bubble) {
+    const notice = document.createElement('div');
+    notice.setAttribute('role', 'status');
+    notice.textContent = t('playground.contentFiltered');
+    bubble.appendChild(notice);
+}
+
 async function unaryResponse(provider, model, bubble, params) {
     isStreaming = true;
     updateInputState();
@@ -512,6 +519,7 @@ async function unaryResponse(provider, model, bubble, params) {
             const historyContent = content.replace(/data:[^;]+;base64,[A-Za-z0-9+/=]+/g, t('playground.imagePlaceholder'));
             messages.push({role: 'assistant', content: historyContent});
         }
+        if (json.choices?.[0]?.finish_reason === 'content_filter') appendFilterNotice(bubble);
 
     } catch (e) {
         if (e.name === 'AbortError') {
@@ -541,6 +549,7 @@ async function streamResponse(provider, model, bubble, params) {
     currentAbortController = new AbortController();
     let accumulated = '';
     let accumulatedReasoning = '';
+    let filtered = false;
     let errorMsg = '';
 
     try {
@@ -588,7 +597,9 @@ async function streamResponse(provider, model, bubble, params) {
                     const json = JSON.parse(data);
                     if (json.error) throw new Error(json.error.message || t('playground.reqFailed'));
                     
-                    const delta = json.choices?.[0]?.delta;
+                    const choice = json.choices?.[0];
+                    if (choice?.finish_reason === 'content_filter') filtered = true;
+                    const delta = choice?.delta;
                     const content = delta?.content || '';
                     const reasoning = delta?.reasoning_content || delta?.thinking || '';
                     
@@ -632,8 +643,10 @@ async function streamResponse(provider, model, bubble, params) {
             }
         }
 
-        const historyContent = accumulated.replace(/data:[^;]+;base64,[A-Za-z0-9+/=]+/g, t('playground.imagePlaceholder'));
-        messages.push({role: 'assistant', content: historyContent});
+        if (accumulated) {
+            const historyContent = accumulated.replace(/data:[^;]+;base64,[A-Za-z0-9+/=]+/g, t('playground.imagePlaceholder'));
+            messages.push({role: 'assistant', content: historyContent});
+        }
 
     } catch (e) {
         if (e.name === 'AbortError') {
@@ -661,6 +674,7 @@ async function streamResponse(provider, model, bubble, params) {
                 contentDiv.innerHTML = renderMarkdown(accumulated);
                 while (contentDiv.firstChild) bubble.appendChild(contentDiv.firstChild);
             }
+            if (filtered) appendFilterNotice(bubble);
         }
         finalizeRequestUI({ shouldFocusInput: true });
     }
@@ -734,6 +748,8 @@ function appendMessage(role, text) {
         });
         contentWrapper.appendChild(actions);
     } else if (role === 'user') {
+        // A refusal notice has a bubble but no assistant message in history.
+        wrapper.dataset.historyIndex = messages.length;
         const actions = document.createElement('div');
         actions.className = 'pg-message-actions';
         actions.innerHTML = `
@@ -894,7 +910,8 @@ function retryMessage(messageWrapper, originalDisplayText) {
 
     // Extract original text from history if possible (to avoid [Attachment: ...] markers)
     let retryText = originalDisplayText;
-    const historyMsg = messages[index];
+    const historyIndex = Number(messageWrapper.dataset.historyIndex);
+    const historyMsg = messages[historyIndex];
     if (historyMsg && historyMsg.role === 'user') {
         if (typeof historyMsg.content === 'string') {
             retryText = historyMsg.content;
@@ -910,7 +927,7 @@ function retryMessage(messageWrapper, originalDisplayText) {
     }
 
     // 2. Remove from messages array
-    messages.splice(index);
+    messages.splice(historyIndex);
 
     // 3. Put text back to input and trigger send
     const input = getInput();

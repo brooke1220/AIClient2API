@@ -9,7 +9,7 @@ import { KIRO_USAGE_DETAILS } from '../src/providers/claude/kiro-cache-usage.js'
 import { ClaudeConverter } from '../src/converters/strategies/ClaudeConverter.js';
 import { extractNormalizedUsage, mergeNormalizedUsage } from '../src/utils/usage-normalizer.js';
 import logger from '../src/utils/logger.js';
-import { collect, frame, model, service, text, tick, openStream, bounded } from './helpers/kiro-safety-fixtures.js';
+import { collect, frame, model, service, text, tick, openStream, bounded, systemFieldFeatureKey, warmInstructionsFlag } from './helpers/kiro-safety-fixtures.js';
 
 const sourceText = 'stable prompt with enough content '.repeat(100);
 const request = () => ({ metadata: { session_id: 'cache-integration-session' }, messages: [{ role: 'user', content: [
@@ -31,6 +31,168 @@ function backend(config = {}) {
 
 beforeEach(() => { kiroCacheMeter.clear(); jest.clearAllMocks(); });
 
+function responsesBackend(config = {}) {
+    const value = backend({ KIRO_REQUEST_API: 'create-response', ...config });
+    const usage = { input_tokens: 12000, output_tokens: 6 };
+    const post = jest.fn(async () => ({ data: Readable.from([
+        { type: 'response.output_text.delta', delta: 'answer' },
+        { type: 'response.completed', response: { status: 'completed', usage } }
+    ].map(event => Buffer.from(`data: ${JSON.stringify(event)}\n\n`))) }));
+    const features = jest.fn(async () => ({ data: { configuration: {} } }));
+    value.axiosInstance.request = config => config.method === 'get' ? features(config) : post(config);
+    return { value, post, features, usage };
+}
+
+describe('CreateResponse prompt cache accounting', () => {
+    test.each(['generateContentStream', 'generateContentStreamBuffered', 'generateContent'])('%s estimates explicit prefixes within the reported total', async method => {
+        const { value, post } = responsesBackend();
+        value.estimateInputTokensAsync = jest.fn(async () => 50000);
+        const run = async () => method === 'generateContent' ? (await value[method](model, request())).usage
+            : usageOf(await collect(value[method](model, request())));
+        const cold = await run(), warm = await run();
+        expect(cold.cache_creation_input_tokens).toBeGreaterThan(0);
+        expect(cold.cache_read_input_tokens).toBe(0);
+        expect(warm.cache_read_input_tokens).toBe(cold.cache_creation_input_tokens);
+        expect(warm.cache_creation_input_tokens).toBe(0);
+        expect(warm.input_tokens).toBeGreaterThan(0);
+        for (const usage of [cold, warm]) {
+            expect(extractNormalizedUsage({ usage })).toMatchObject({ promptTokens: 12000, totalTokens: 12006, cacheSource: 'estimated' });
+            expect(usage[KIRO_USAGE_DETAILS]).toMatchObject({ policy: 'explicit', totalSource: 'provider_total' });
+        }
+        expect(value.estimateInputTokensAsync).not.toHaveBeenCalled();
+        expect(post.mock.calls[0][0].data.input).toHaveLength(1);
+        expect(JSON.stringify(post.mock.calls[0][0].data)).not.toMatch(/cache_control|_kiroCache|cacheAccounting/);
+    });
+
+    test('history follows the actual tools, signed reasoning, calls and results, excluding the current turn', async () => {
+        const { value } = responsesBackend();
+        const body = { metadata: request().metadata, tools: [{ name: 'read', description: 'Read', input_schema: {} }], messages: [
+            { role: 'user', content: sourceText },
+            { role: 'assistant', content: [{ type: 'thinking', thinking: 'thinking', signature: 'signature' },
+                { type: 'tool_use', id: 'call', name: 'read', input: { path: 'file' } }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call', content: sourceText }] },
+            { role: 'assistant', content: 'answer' }, { role: 'user', content: 'fresh' }
+        ] };
+        const run = async () => (await value.generateContent(model, structuredClone(body))).usage;
+        const first = await run();
+        expect(first[KIRO_USAGE_DETAILS].policy).toBe('history');
+        expect(first.cache_creation_input_tokens).toBeGreaterThan(0);
+        body.messages.at(-1).content = 'other';
+        const repeat = await run();
+        expect(repeat.cache_read_input_tokens).toBeGreaterThan(0);
+        expect(repeat.cache_creation_input_tokens).toBe(0);
+        expect(repeat.input_tokens).toBeGreaterThan(0);
+        body.messages[1].content[0].signature = 'new signature';
+        expect((await run()).cache_creation_input_tokens).toBeGreaterThan(0);
+        body.messages[2].content[0].content = 'different result';
+        expect((await run()).cache_creation_input_tokens).toBeGreaterThan(0);
+        body.tools[0].description = 'different tool';
+        expect((await run()).cache_read_input_tokens).toBe(0);
+    });
+
+    test('system marks survive fallback, which has a separate prefix from independent instructions', async () => {
+        const { value, post, features } = responsesBackend();
+        const body = { metadata: request().metadata, system: [
+            { type: 'text', text: sourceText, cache_control: { type: 'ephemeral', ttl: '1h' } },
+            { type: 'text', text: 'variable' }
+        ], messages: [{ role: 'user', content: 'question' }] };
+        const run = async () => (await value.generateContent(model, structuredClone(body))).usage;
+        const inline = await run();
+        expect(inline.cache_creation.ephemeral_1h_input_tokens).toBeGreaterThan(0);
+        expect(post.mock.lastCall[0].data.instructions).toBeUndefined();
+        body.system[1].text = 'changed';
+        expect((await run()).cache_read_input_tokens).toBeGreaterThan(0);
+        features.mockResolvedValue({ data: { configuration: { [systemFieldFeatureKey]: true } } });
+        value._kiroCreateResponseInstructions = null;
+        await warmInstructionsFlag(value);
+        expect((await run()).cache_read_input_tokens).toBe(0);
+        expect(post.mock.lastCall[0].data.instructions).toContain(sourceText);
+        expect((await run()).cache_read_input_tokens).toBeGreaterThan(0);
+
+        kiroCacheMeter.clear();
+        post.mockRejectedValueOnce(Object.assign(new Error('instructions disabled'), { response: { status: 400, data: {
+            error: { type: 'invalid_request', code: 'unsupported_parameter', param: 'instructions',
+                message: 'systemPrompt field is not enabled for this user.' }
+        } } }));
+        const retried = await run();
+        expect(post.mock.calls.at(-2)[0].data.instructions).toContain(sourceText);
+        expect(post.mock.lastCall[0].data.instructions).toBeUndefined();
+        expect(retried.cache_creation.ephemeral_1h_input_tokens).toBeGreaterThan(0);
+        expect(kiroCacheMeter.entries.size).toBe(1);
+        expect((await run()).cache_read_input_tokens).toBe(retried.cache_creation_input_tokens);
+    });
+
+    test('an interrupted SSE response never publishes the prefix', async () => {
+        const { value, post } = responsesBackend();
+        post.mockResolvedValueOnce({ data: Readable.from(['data: {"type":"response.output_text.delta","delta":"partial"}\n\n']) });
+        await expect(value.generateContent(model, request())).rejects.toMatchObject({ code: 'KIRO_STREAM_INTEGRITY' });
+        expect(kiroCacheMeter.entries.size).toBe(0);
+        expect((await value.generateContent(model, request())).usage.cache_read_input_tokens).toBe(0);
+    });
+
+    test('history excludes a single user turn unless explicitly marked', async () => {
+        const { value } = responsesBackend({ KIRO_REQUEST_TRACE: true });
+        const body = { metadata: request().metadata, messages: [{ role: 'user', content: sourceText }] };
+        const response = await value.generateContent(model, structuredClone(body));
+        expect(response.usage).toMatchObject({ input_tokens: 12000, cache_creation_input_tokens: 0 });
+        expect(response.usage[KIRO_USAGE_DETAILS].reason).toBe('no_reusable_prefix');
+        const trace = logger.info.mock.calls.find(([line]) => line.startsWith('[Kiro Trace]'))[0];
+        expect(JSON.parse(trace.slice('[Kiro Trace] '.length))).toMatchObject({ totalInputTokens: 12000, usageSource: 'provider' });
+        expect(kiroCacheMeter.entries.size).toBe(0);
+        body.cache_control = { type: 'ephemeral' };
+        expect((await value.generateContent(model, structuredClone(body))).usage.cache_creation_input_tokens).toBe(12000);
+        expect((await value.generateContent(model, structuredClone(body))).usage.cache_read_input_tokens).toBe(12000);
+    });
+
+    test('multiple tool results in the current turn require their own explicit mark', async () => {
+        const { value } = responsesBackend();
+        const ids = ['first', 'second'];
+        const body = { metadata: request().metadata, messages: [
+            { role: 'user', content: 'read files' },
+            { role: 'assistant', content: ids.map(id => ({ type: 'tool_use', id, name: 'read', input: { id } })) },
+            { role: 'user', content: ids.map(id => ({ type: 'tool_result', tool_use_id: id, content: sourceText })) }
+        ] };
+        const run = async () => (await value.generateContent(model, structuredClone(body))).usage;
+        const history = await run();
+        expect(history.input_tokens).toBeGreaterThan(6000);
+        body.messages.at(-1).content[0].cache_control = { type: 'ephemeral' };
+        const marked = await run();
+        expect(marked.cache_creation_input_tokens).toBeGreaterThan(0);
+        expect(marked.input_tokens).toBeGreaterThan(0);
+        expect(marked.input_tokens).toBeLessThan(history.input_tokens);
+        body.messages.at(-1).content[1].content = 'different result';
+        expect((await run()).cache_creation_input_tokens).toBe(0);
+    });
+
+    test.each(['off', 'observe', 'estimate'])('%s respects partial provider counts, explicit zeros and full snapshots', async mode => {
+        const { value, usage } = responsesBackend({ KIRO_PROMPT_CACHE_MODE: mode });
+        usage.input_tokens_details = { cached_tokens: 1000 };
+        const run = async () => (await value.generateContent(model, request())).usage;
+        const cold = await run();
+        expect(cold.cache_read_input_tokens).toBe(1000);
+        expect(cold.input_tokens).toBeGreaterThan(0);
+        expect(cold.input_tokens + cold.cache_creation_input_tokens).toBe(11000);
+        if (mode === 'estimate') {
+            expect(cold.cache_creation_input_tokens).toBeGreaterThan(0);
+            expect(extractNormalizedUsage({ usage: cold }).cacheSource).toBe('mixed');
+        } else expect(cold.cache_creation_input_tokens).toBe(0);
+        usage.input_tokens_details = { cache_creation_tokens: 0 };
+        const warm = await run();
+        expect(warm.cache_creation_input_tokens).toBe(0);
+        expect(warm.input_tokens + warm.cache_read_input_tokens).toBe(12000);
+        if (mode === 'estimate') expect(warm.cache_read_input_tokens).toBeGreaterThan(0);
+        else expect(warm.cache_read_input_tokens).toBe(0);
+        if (mode === 'observe') expect(warm[KIRO_USAGE_DETAILS].observed.read).toBeGreaterThan(0);
+        if (mode === 'off') expect(kiroCacheMeter.entries.size).toBe(0);
+        usage.input_tokens_details = { cached_tokens: 0 };
+        expect((await run()).cache_read_input_tokens).toBe(0);
+        usage.input_tokens_details = { cached_tokens: 0, cache_creation_tokens: 0 };
+        expect(await run()).toMatchObject({ input_tokens: 12000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
+        usage.input_tokens_details = { cached_tokens: 3000, cache_creation_tokens: 500 };
+        expect(await run()).toMatchObject({ input_tokens: 8500, cache_read_input_tokens: 3000, cache_creation_input_tokens: 500 });
+    });
+});
+
 describe('Kiro cache accounting through request, stream and protocol conversion', () => {
     test.each(['generateContentStream', 'generateContentStreamBuffered', 'generateContent'])('%s writes then reads the same actual prefix', async method => {
         const value = backend();
@@ -48,8 +210,8 @@ describe('Kiro cache accounting through request, stream and protocol conversion'
         const sent = JSON.stringify(value.axiosInstance.request.mock.calls[0][0].data);
         expect(sent).not.toMatch(/_kiro|cacheAccounting|session_id|cache_control/);
     });
-    test('live starts at zero, buffered starts at final usage, all consumers receive the same total', async () => {
-        const value = backend();
+    test.each([false, true])('live starts at zero, buffered starts at final usage, all consumers receive the same total (CreateResponse: %s)', async createResponse => {
+        const value = createResponse ? responsesBackend().value : backend();
         await collect(value.generateContentStream(model, request()));
         const events = await collect(value.generateContentStream(model, request()));
         expect(events[0].message.usage.input_tokens).toBe(0);
@@ -189,13 +351,13 @@ describe('Kiro cache accounting through request, stream and protocol conversion'
         const otherEndpoint = backend(); otherEndpoint.baseUrl = 'https://other.mock.invalid/generateAssistantResponse';
         expect((await otherEndpoint.generateContent(model, request())).usage.cache_read_input_tokens).toBe(0);
     });
-    test('trimmed or rewritten marked entries are never widened into surviving history', async () => {
+    test.each([false, true])('trimmed or rewritten marked entries are never widened into surviving history (CreateResponse: %s)', async createResponse => {
         const value = backend({ KIRO_TRIM_HISTORY: true, KIRO_MAX_PAYLOAD_BYTES: 2400 });
         const messages = [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'first answer' },
             { role: 'user', content: [{ type: 'text', text: 'removed '.repeat(300), cache_control: { type: 'ephemeral' } }] },
             { role: 'assistant', content: 'old answer' }, { role: 'user', content: 'keep' },
             { role: 'assistant', content: 'keep answer' }, { role: 'user', content: 'current' }];
-        const payload = await value.buildCodewhispererRequest(messages, model, null, null, null, null, null, { messages });
+        const payload = await value.buildCodewhispererRequest(messages, model, null, null, null, null, null, { messages }, { kiroCreateResponse: createResponse });
         const p = buildKiroCacheProfile(payload, payload._kiroCacheSourceInfo, value.config);
         expect(JSON.stringify(payload)).not.toContain('removed removed');
         expect(p).toMatchObject({ policy: 'explicit', reason: 'unmapped_breakpoint', breakpoints: [] });

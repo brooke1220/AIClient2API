@@ -53,16 +53,24 @@ export function resolveKiroCacheUsage({ inputTokens, outputTokens, nativeUsage, 
     let read = known('cache_read_input_tokens') ? native.cache_read_input_tokens : 0;
     let creation = known('cache_creation_input_tokens') ? native.cache_creation_input_tokens : 0;
     let conflict = false;
+    if (!canEstimate && totalSource === 'provider_total' && !known('input_tokens')) {
+        // With only one reported cache component the remainder includes any
+        // unreported component. Count it once, even with estimation disabled.
+        input = Math.max(0, input - read - creation);
+    }
     if (canEstimate) {
         const total = Math.max(integer(inputTokens), read + creation + (known('input_tokens') ? input : 0));
         conflict = total > integer(inputTokens);
         let remaining = total - read - creation - (known('input_tokens') ? input : 0);
+        // A provider read may already cover some of our predicted writes
+        // (or vice versa). Keep the uncached tail outside the estimate.
+        const available = Math.max(0, estimated.read + estimated.creation - read - creation);
         if (!known('cache_read_input_tokens')) {
-            read = Math.min(remaining, estimated.read);
+            read = Math.min(remaining, available, estimated.read);
             remaining -= read;
         }
         if (!known('cache_creation_input_tokens')) {
-            creation = Math.min(remaining, estimated.creation);
+            creation = Math.min(remaining, available, estimated.creation);
             remaining -= creation;
         }
         if (!known('input_tokens')) input = remaining;

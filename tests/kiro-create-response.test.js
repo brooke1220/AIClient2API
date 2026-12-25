@@ -8,7 +8,7 @@ import logger from '../src/utils/logger.js';
 import { KiroApiService } from '../src/providers/claude/claude-kiro.js';
 import { KiroCreateResponseStream, placeCreateResponseInstructionsInInput } from '../src/providers/claude/kiro-create-response.js';
 import { createKiroSessionContext } from '../src/providers/claude/kiro-session.js';
-import { collect, missingAssistantTurn, service, systemFieldFeatureKey } from './helpers/kiro-safety-fixtures.js';
+import { bounded, collect, missingAssistantTurn, service, systemFieldFeatureKey, warmInstructionsFlag } from './helpers/kiro-safety-fixtures.js';
 
 const model = 'claude-opus-5.5';
 const event = (type, fields) => ({ type, ...fields });
@@ -48,6 +48,7 @@ test('OAuth sends CreateResponse with independent instructions, history, tools a
     const { value, adapter, features } = backend(event('response.output_text.delta', { delta: '你好' }), completed);
     value.authMethod = 'builder-id';
     features.mockResolvedValue(featureResponse(true));
+    await warmInstructionsFlag(value);
     const result = await value.generateContent(model, {
         system: [{ type: 'text', text: 'system-one' }, { type: 'text', text: 'system-two' }],
         thinking: { type: 'adaptive' }, output_config: { effort: 'xhigh' },
@@ -93,6 +94,7 @@ test('OAuth sends CreateResponse with independent instructions, history, tools a
     const summary = logger.info.mock.calls.map(([line]) => line).find(line => typeof line === 'string' && line.startsWith('[Kiro Trace]'));
     expect(summary).toContain('"operation":"CreateResponse"');
     expect(summary).toContain('"wireEffort":"xhigh"');
+    expect(summary).toContain('"featureConfig":"hit"');
     expect(summary).not.toContain('system-one');
     expect(summary).not.toContain('mock-signature');
 });
@@ -103,7 +105,8 @@ test.each([
     ['claude-sonnet-5', 'disabled', 'low', { type: 'disabled', effort: 'low' }],
     ['claude-sonnet-5', 'disabled', undefined, { type: 'disabled' }],
     ['claude-sonnet-5', 'adaptive', 'max', { type: 'adaptive', effort: 'max' }],
-    [model, 'disabled', 'xhigh', { effort: 'xhigh' }]
+    [model, 'disabled', 'xhigh', { effort: 'xhigh' }],
+    ['grok-4.7', 'adaptive', 'xhigh', { effort: 'xhigh' }]
 ])('maps CreateResponse reasoning for %s, %s, %s', async (name, type, effort, reasoning) => {
     const { value, adapter } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
     await value.generateContent(name, {
@@ -112,6 +115,17 @@ test.each([
         ...(effort !== undefined && { output_config: { effort } })
     });
     expect(JSON.parse(adapter.mock.lastCall[0].data).reasoning).toEqual(reasoning);
+});
+
+test('CreateResponse keeps Grok 4.7 as the exact upstream model ID', async () => {
+    const { value, adapter } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
+    await value.generateContent('grok-4.7', {
+        messages: [{ role: 'user', content: 'hello' }],
+        thinking: { type: 'adaptive' }, output_config: { effort: 'xhigh' }
+    });
+    expect(JSON.parse(adapter.mock.lastCall[0].data)).toMatchObject({
+        model: 'grok-4.7', reasoning: { effort: 'xhigh' }, stream: true
+    });
 });
 
 test('streams signed reasoning and tool arguments once, using call ID instead of the SSE item ID', async () => {
@@ -133,6 +147,7 @@ test('streams signed reasoning and tool arguments once, using call ID instead of
 test('recovers from disabled instructions without dropping prompt, tool history or effort, scoped to the credential', async () => {
     const { value, adapter, features } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
     features.mockResolvedValue(featureResponse(true));
+    await warmInstructionsFlag(value);
     adapter.mockImplementationOnce(config => rejectUpstream(config, instructionsDisabled));
     const body = {
         system: 'system context', thinking: { type: 'adaptive' }, output_config: { effort: 'xhigh' },
@@ -168,13 +183,16 @@ test('recovers from disabled instructions without dropping prompt, tool history 
 
     value.accessToken = 'different-credential';
     await value.generateContent(model, body);
+    await value._kiroCreateResponseInstructions.pending;
+    await value.generateContent(model, body);
     expect(features).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(adapter.mock.calls[3][0].data).instructions).toBe('system context');
+    expect(JSON.parse(adapter.mock.lastCall[0].data).instructions).toBe('system context');
 });
 
 test.each([undefined, false, 'true'])('uses the compatible CreateResponse body when the upstream flag is %p', async enabled => {
     const { value, adapter, features } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
     if (enabled !== undefined) features.mockResolvedValue(featureResponse(enabled));
+    await warmInstructionsFlag(value);
     await value.generateContent(model, {
         system: 'system context', messages: [{ role: 'user', content: 'hello' }],
         thinking: { type: 'adaptive' }, output_config: { effort: 'xhigh' }
@@ -243,6 +261,7 @@ test('does not replay a different unsupported parameter or an in-stream failure'
     const body = { system: 'system context', messages: [{ role: 'user', content: 'hello' }] };
     const { value, adapter, features } = backend(event('error', { error: instructionsDisabled }));
     features.mockResolvedValue(featureResponse(true));
+    await warmInstructionsFlag(value);
     adapter.mockImplementationOnce(config => rejectUpstream(config, { ...instructionsDisabled, param: 'reasoning' }));
     await expect(value.generateContent(model, body)).rejects.toMatchObject({ response: { status: 400 } });
     expect(adapter).toHaveBeenCalledTimes(1);
@@ -255,18 +274,23 @@ test('uses the compatible request while feature configuration is unavailable and
     features.mockRejectedValueOnce(new Error('mock feature endpoint unavailable')).mockResolvedValue(featureResponse(true));
     const body = { system: 'system context', messages: [{ role: 'user', content: 'hello' }] };
     await value.generateContent(model, body);
+    await value._kiroCreateResponseInstructions.pending;
     await value.generateContent(model, body);
     expect(features).toHaveBeenCalledTimes(1);
     expect(adapter.mock.calls.every(([request]) => !JSON.parse(request.data).instructions)).toBe(true);
+    expect(logger.info.mock.calls.flat().join(' ')).toContain('"featureConfig":"backoff"');
 
     const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 61000);
-    try { await value.generateContent(model, body); }
-    finally { clock.mockRestore(); }
+    try {
+        await value.generateContent(model, body);
+        await value._kiroCreateResponseInstructions.pending;
+        await value.generateContent(model, body);
+    } finally { clock.mockRestore(); }
     expect(features).toHaveBeenCalledTimes(2);
     expect(JSON.parse(adapter.mock.lastCall[0].data).instructions).toBe('system context');
 });
 
-test('shares the lookup between concurrent requests and discards an old profile result', async () => {
+test('concurrent generations finish before a shared lookup and discard an old profile result', async () => {
     const { value, adapter, features } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
     const body = { system: 'system context', messages: [{ role: 'user', content: 'hello' }] };
     let release, started;
@@ -275,18 +299,59 @@ test('shares the lookup between concurrent requests and discards an old profile 
     features.mockImplementationOnce(() => { started(); return pending; }).mockResolvedValue(featureResponse(false));
     const first = value.generateContent(model, body);
     await fetching;
-    const second = value.generateContent(model, body);
-    await new Promise(resolve => setImmediate(resolve));
+    const lookup = value._kiroCreateResponseInstructions.pending;
+    const second = collect(value.generateContentStream(model, body));
+    const [unary, stream] = await bounded(Promise.all([first, second]));
+    expect(unary.content[0].text).toBe('ok');
+    expect(stream.some(chunk => chunk.delta?.text === 'ok')).toBe(true);
     expect(features).toHaveBeenCalledTimes(1);
-    expect(adapter).not.toHaveBeenCalled();
+    expect(adapter).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(adapter.mock.calls[0][0].data).input[0]).toEqual({ role: 'user', content: body.system });
+    const records = prefix => logger.info.mock.calls.flat().filter(line => line.startsWith(prefix))
+        .map(line => JSON.parse(line.slice(prefix.length)));
+    const traces = records('[Kiro Trace] ');
+    expect(traces.map(trace => trace.featureConfig).sort()).toEqual(['miss', 'pending']);
+    expect(traces[0]).toMatchObject({ featureCheckMs: expect.any(Number), queueMs: expect.any(Number),
+        dispatchMs: expect.any(Number), requestShape: { wireInstructionsInInput: true } });
+    expect(records('[Kiro Feature] ')).toEqual([]);
 
     value.profileArn += '-other';
     await value.generateContent(model, body);
+    await value._kiroCreateResponseInstructions.pending;
     release(featureResponse(true));
-    await Promise.all([first, second]);
+    await lookup;
+    await value.generateContent(model, body);
     expect(features).toHaveBeenCalledTimes(2);
-    expect(adapter).toHaveBeenCalledTimes(3);
+    expect(adapter).toHaveBeenCalledTimes(4);
     expect(adapter.mock.calls.every(([request]) => !JSON.parse(request.data).instructions)).toBe(true);
+    const result = records('[Kiro Feature] ').find(entry => entry.outcome === 'enabled');
+    expect(result).toEqual({ requestId: traces.find(trace => trace.featureConfig === 'miss').requestId,
+        attempt: 1, outcome: 'enabled', durationMs: expect.any(Number) });
+});
+
+test('refreshes before TTL, never using an expired positive flag while the refresh is pending', async () => {
+    const { value, adapter, features } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
+    const body = { system: 'system context', messages: [{ role: 'user', content: 'hello' }] };
+    let release;
+    features.mockResolvedValueOnce(featureResponse(true)).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await warmInstructionsFlag(value);
+    const expiry = value._kiroCreateResponseInstructions.expiresAt;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(expiry - 30000);
+    try {
+        await bounded(value.generateContent(model, body));
+        expect(features).toHaveBeenCalledTimes(2);
+        expect(JSON.parse(adapter.mock.lastCall[0].data).instructions).toBe(body.system);
+        clock.mockReturnValue(expiry);
+        await bounded(value.generateContent(model, body));
+        expect(JSON.parse(adapter.mock.lastCall[0].data)).not.toHaveProperty('instructions');
+        release(featureResponse(true));
+        await value._kiroCreateResponseInstructions.pending;
+        await value.generateContent(model, body);
+        expect(JSON.parse(adapter.mock.lastCall[0].data).instructions).toBe(body.system);
+        expect(features).toHaveBeenCalledTimes(2);
+    } finally {
+        clock.mockRestore();
+    }
 });
 
 test('surfaces explicit refusals and skips feature discovery for requests without instructions', async () => {
@@ -295,6 +360,21 @@ test('surfaces explicit refusals and skips feature discovery for requests withou
     expect(result).toMatchObject({ stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'reasoning_extraction' } });
     expect(adapter).toHaveBeenCalledTimes(1);
     expect(features).not.toHaveBeenCalled();
+});
+
+test.each([
+    ['content_filter', 'content_filter'],
+    ['policy', 'policy'],
+    ['private-category', 'other']
+])('logs only recognized refusal categories for %s', async (category, expected) => {
+    const { value } = backend(event('response.refusal.done', { refusal: 'private-text' }),
+        event('response.incomplete', { response: { incomplete_details: { reason: 'content_filter', category } } }));
+    const result = await value.generateContent(model, { messages: [{ role: 'user', content: 'mock only' }] });
+    expect(result.stop_reason).toBe('refusal');
+    const logs = logger.info.mock.calls.flat().filter(line => /^\[Kiro (Trace\]|Stream\] Upstream refusal)/.test(line));
+    expect(logs.join(' ')).toContain(`"refusalCategory":"${expected}"`);
+    expect(logs.join(' ')).toContain(`category=${expected}`);
+    expect(logs.join(' ')).not.toMatch(/private-/);
 });
 
 test('rejects a disconnected stream after text, and validates SSE errors and frame limits', async () => {

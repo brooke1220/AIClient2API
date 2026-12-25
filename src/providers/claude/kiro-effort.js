@@ -32,6 +32,11 @@ const GPT_EFFORT_MODELS = new Set([
     'gpt-5.6-luna'
 ]);
 
+// Local CreateResponse mapping for Grok uses the Responses-style
+// reasoning.effort field, separate from Claude's output_config/thinking schema.
+const GROK_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const GROK_EFFORT_MODELS = new Set(['grok-4.7']);
+
 function normalizeModel(model) {
     return String(model || '').toLowerCase().replace(/^[^:]+:/, '').replace('gpt-5_6', 'gpt-5.6');
 }
@@ -77,6 +82,23 @@ export function buildKiroAdditionalModelRequestFields(model, thinking, outputCon
             effort = 'none';
         } else if (explicitEffort) {
             effort = GPT_EFFORT_LEVELS.has(explicitEffort) ? explicitEffort : 'high';
+        }
+
+        return effort ? { reasoning: { effort } } : undefined;
+    }
+
+    if (GROK_EFFORT_MODELS.has(normalizedModel)) {
+        const value = reasoningEffort || outputConfig?.effort || (thinking?.type === 'enabled' || thinking?.type === 'adaptive' ? thinking?.effort : null);
+        const explicitEffort = typeof value === 'string' ? value.toLowerCase().trim() : '';
+        let effort = '';
+        if (thinking?.type === 'disabled') {
+            effort = 'none';
+        } else if (explicitEffort) {
+            effort = GROK_EFFORT_LEVELS.has(explicitEffort) ? explicitEffort : 'high';
+        } else if (thinking?.type === 'enabled' || thinking?.type === 'adaptive') {
+            // Kiro's Grok 4.7 picker shows `Default: High` when no slider
+            // value is supplied. Match that editor default for API callers.
+            effort = 'high';
         }
 
         return effort ? { reasoning: { effort } } : undefined;

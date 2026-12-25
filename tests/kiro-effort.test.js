@@ -1,4 +1,5 @@
 import { buildKiroAdditionalModelRequestFields, isKiroAlwaysOnThinkingModel } from '../src/providers/claude/kiro-effort.js';
+import { getCatalogProviderModels, getModelDefaultSpec } from '../src/providers/model-specs.js';
 
 const model = 'claude-sonnet-4.6';
 const fields = (thinking, outputConfig = null, reasoningEffort = null, name = model) =>
@@ -85,5 +86,20 @@ describe('Kiro Claude effort mapping preserves every supported request source', 
         expect(fields({ type: 'adaptive', effort: 'high' }, null, null, name)).toBeUndefined();
         expect(fields(null, { effort: 'medium' }, 'low', name)).toEqual({ reasoning: { effort: 'low' } });
         expect(fields({ type: 'disabled' }, { effort: 'high' }, 'max', name)).toEqual({ reasoning: { effort: 'none' } });
+    });
+    test('Grok 4.7 is listed for claude-kiro-oauth with the configured limits', () => {
+        expect(getCatalogProviderModels()['claude-kiro-oauth']).toContain('grok-4.7');
+        expect(getModelDefaultSpec('grok-4.7', 'claude-kiro-oauth')).toMatchObject({
+            contextLength: 500000, maxOutputTokens: 131072
+        });
+    });
+    test.each(['low', 'medium', 'high', 'xhigh', 'max'])('Grok 4.7 preserves %s in Kiro reasoning', effort => {
+        expect(fields({ type: 'adaptive', effort }, null, null, 'grok-4.7')).toEqual({ reasoning: { effort } });
+    });
+    test('Grok 4.7 follows Kiro editor Default: High when effort is omitted', () => {
+        expect(fields({ type: 'adaptive' }, null, null, 'grok-4.7')).toEqual({ reasoning: { effort: 'high' } });
+    });
+    test('Grok 4.7 disabled thinking uses Kiro reasoning none', () => {
+        expect(fields({ type: 'disabled' }, null, null, 'grok-4.7')).toEqual({ reasoning: { effort: 'none' } });
     });
 });

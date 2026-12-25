@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import logger from '../../utils/logger.js';
-import { readKiroTokenUsage, readKiroMetering, readKiroRefusalDetails } from './kiro-response-metadata.js';
+import { readKiroTokenUsage, readKiroMetering, kiroRefusalLogCategory } from './kiro-response-metadata.js';
 import { getKiroMetadataStopReason } from './kiro-event-stream.js';
 import { hasKiroToolArguments } from './kiro-tool-assembler.js';
 
@@ -87,6 +87,19 @@ export function createKiroRequestTrace(service, model, options, placeholderToolN
             if (instructionsInInput) record.requestShape.wireInstructionsInInput = true;
         },
         instructionsRejected() { record.instructionsRejected = true; },
+        featureCheck(status, start) {
+            record.featureConfig = status;
+            record.featureCheckMs = Math.round(performance.now() - start);
+        },
+        featureResult(outcome, start) {
+            // The lookup can complete after the generation trace has been emitted.
+            logger.info(`[Kiro Feature] ${JSON.stringify({ requestId: record.requestId, attempt: record.attempt,
+                outcome, durationMs: Math.round(performance.now() - start) })}`);
+        },
+        dispatch(queuedAt, sentAt) {
+            record.queueMs = Math.round(sentAt - queuedAt);
+            record.dispatchMs = Math.round(sentAt - origin);
+        },
         headers() { record.headersMs ??= sinceOrigin(); },
         accept(event) {
             if (['content', 'reasoning', 'toolUse'].includes(event.type)) record.firstEventMs ??= Math.round(performance.now() - started);
@@ -118,11 +131,13 @@ export function createKiroRequestTrace(service, model, options, placeholderToolN
             if (event.type === 'metadata') {
                 const usage = readKiroTokenUsage(event.data.tokenUsage);
                 if (usage) record.usage = { ...record.usage, ...usage };
+                if (record.operation === 'CreateResponse' && Number.isSafeInteger(event.data.usage?.inputTokens)) {
+                    record.totalInputTokens = event.data.usage.inputTokens;
+                }
                 const reason = getKiroMetadataStopReason(event.data);
                 if (reason === 'refusal') {
                     record.stopReason = 'refusal';
-                    if (readKiroRefusalDetails(event.data).category === 'reasoning_extraction') record.refusalCategory = 'reasoning_extraction';
-                    else record.refusalCategory ??= 'other';
+                    record.refusalCategory = kiroRefusalLogCategory(event.data, record.refusalCategory);
                 } else if (record.stopReason !== 'refusal' && reason) {
                     record.stopReason = reason;
                 }
@@ -141,7 +156,7 @@ export function createKiroRequestTrace(service, model, options, placeholderToolN
                 : record.stopReason === 'refusal' ? 'refused'
                 : error ? 'error' : complete ? 'completed' : 'interrupted';
             record.errorKind = error?.kiroErrorKind || error?.code;
-            record.usageSource = record.usage ? 'provider' : 'unreported';
+            record.usageSource = record.usage || record.totalInputTokens !== undefined ? 'provider' : 'unreported';
             logger.info(`[Kiro Trace] ${JSON.stringify(record)}`);
         }
     };

@@ -9,21 +9,24 @@ const sourceKey = message => {
     return hash(JSON.stringify(content));
 };
 
-/** Capture after image conversion, before trimming. Changed/repaired entries
- * deliberately lose their mapping rather than inheriting a broader breakpoint. */
-export function captureKiroCacheSources(sources, request) {
-    const messages = new Map();
+/** Sources reference the original, pre-trim messages. When the guard made a
+ * trimmed copy, only unchanged and unambiguous messages retain their marks. */
+export function captureKiroCacheSources(sources, request, { byReference = false } = {}) {
+    const messages = byReference ? new WeakMap() : new Map();
+    const keyFor = byReference ? wire => wire : sourceKey;
     for (const { wire, ...source } of sources || []) {
-        const key = sourceKey(wire);
+        const key = keyFor(wire);
         messages.set(key, messages.has(key) ? null : source);
     }
+    const system = request.system?.content ?? request.system;
     const declarations = [request.cache_control];
     for (const tool of request.tools || []) declarations.push(tool?.cache_control);
-    for (const block of Array.isArray(request.system) ? request.system : []) declarations.push(block?.cache_control);
+    for (const block of Array.isArray(system) ? system : []) declarations.push(block?.cache_control);
     for (const message of request.messages || []) {
         for (const block of Array.isArray(message.content) ? message.content : []) declarations.push(block?.cache_control);
     }
-    return { messages, declarations: declarations.filter(value => value !== undefined),
+    return { sourceFor: wire => messages.get(keyFor(wire)), system,
+        declarations: declarations.filter(value => value !== undefined),
         automatic: request.cache_control, tools: (request.tools || []).filter(tool => !/^web_?search$/i.test(tool?.name || '')) };
 }
 
@@ -70,12 +73,50 @@ function sourceTextParts(content) {
         : Array.isArray(content) ? content : [];
 }
 
+// Read the final Responses wire in order. The original turns locate declarations
+// only. They cannot supply content that was dropped or rewritten on the way out.
+function visitResponseInput(payload, sources, { addText, addImages, atomic, markHistory }) {
+    const { turns, prefixLength = 0 } = sources;
+    if (payload.instructions) {
+        addText('instructions', payload.instructions, { content: sources.system });
+        markHistory();
+    }
+    for (let i = 0; i < prefixLength; i++) {
+        const item = payload.input[i];
+        addText(item.role, item.content, i === 0 ? { content: sources.system } : undefined);
+        markHistory();
+    }
+    let index = prefixLength;
+    for (const [turnIndex, turn] of turns.entries()) {
+        const parts = sourceTextParts(turn.content);
+        for (; index < prefixLength + turn.end; index++) {
+            const item = payload.input[index];
+            if (item.type === 'function_call' || item.type === 'function_call_output') {
+                const call = item.type === 'function_call';
+                const part = parts.find(block => call ? block?.type === 'tool_use' && block.id === item.call_id
+                    : block?.type === 'tool_result' && block.tool_use_id === item.call_id);
+                atomic(item.type, item, part?.cache_control, `${turnIndex}:${item.type}`);
+            } else if (item.type === 'reasoning') {
+                atomic('reasoning', item);
+            } else if (Array.isArray(item.content)) {
+                const text = item.content.find(block => block.type === 'input_text')?.text || '';
+                addText(item.role, text, turn);
+                addImages(item.content.filter(block => block.type === 'input_image'), parts);
+            } else {
+                addText(item.role, item.content, turn);
+            }
+        }
+        if (turnIndex < turns.length - 1) markHistory();
+    }
+}
+
 /** Fingerprints contain upstream content, including image bytes and tool IDs.
  * Neither hashes nor token totals include cache_control or transport headers. */
 export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = memoizedTokenCount) {
     const state = payload?.conversationState;
     const current = state?.currentMessage?.userInputMessage;
-    const model = current?.modelId || '';
+    const responses = Array.isArray(payload?.input);
+    const model = responses ? payload.model : current?.modelId;
     const policyOption = ['explicit', 'history'].includes(config.KIRO_PROMPT_CACHE_POLICY) ? config.KIRO_PROMPT_CACHE_POLICY : 'auto';
     const declared = sourceInfo?.declarations || [];
     const policy = policyOption === 'auto' ? (declared.length ? 'explicit' : 'history') : policyOption;
@@ -83,9 +124,16 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
     const defaultTtl = Number.isSafeInteger(configuredTtl) && configuredTtl > 0
         ? Math.min(configuredTtl, 3600000) : 300000;
     const profile = { policy, blocks: [], breakpoints: [], total: 0, reason: null,
-        namespace: hash(JSON.stringify(['kiro-prompt-v1', model, state?.conversationId, current?.origin,
-            payload?.additionalModelRequestFields || null])) };
-    if (!state || !current || !model) return { ...profile, reason: 'missing_payload' };
+        namespace: hash(JSON.stringify(responses
+            ? ['kiro-responses-v1', model, payload.metadata, payload.origin, payload.reasoning || null]
+            : ['kiro-prompt-v1', model, state?.conversationId, current?.origin, payload?.additionalModelRequestFields || null])) };
+    if (!model || (responses ? !sourceInfo?.turns : !current)) return { ...profile, reason: 'missing_payload' };
+    // A lone unmarked user turn cannot produce a history hit. Avoid running
+    // the synchronous tokenizer over a potentially large prompt at dispatch.
+    if (responses && policy === 'history' && sourceInfo.turns.length === 1
+        && !payload.tools?.length && !payload.instructions && !sourceInfo.prefixLength) {
+        return { ...profile, reason: 'no_reusable_prefix' };
+    }
     const minimum = kiroCacheMinTokens(model, config);
     let hasher = createHash('sha256');
     const explicit = [];
@@ -107,29 +155,16 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
         return index;
     };
 
-    const wireTools = current.userInputMessageContext?.tools || [];
-    let toolIndex = 0;
-    for (const tool of wireTools) {
-        if (!tool.toolSpecification) continue; // cachePoint is a declaration, not prompt text
-        const source = sourceInfo?.tools?.[toolIndex++];
-        atomic('tool', tool.toolSpecification, source?.cache_control);
-    }
-    if (profile.blocks.length) implicit.push({ index: profile.blocks.length - 1, ttlMs: defaultTtl });
-
-    const entries = [...(state.history || []), { userInputMessage: current }];
-    for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
-        const entry = entries[entryIndex];
-        const role = entry.userInputMessage ? 'user' : 'assistant';
-        const message = entry.userInputMessage || entry.assistantResponseMessage;
-        if (!message) continue;
-        const source = sourceInfo?.messages?.get(sourceKey(message));
-        const text = typeof message.content === 'string' ? message.content : '';
-        hasher.update(frame([role, message.modelId || model, message.origin || null]));
+    const markHistory = () => {
+        if (profile.blocks.length) implicit.push({ index: profile.blocks.length - 1, ttlMs: defaultTtl });
+    };
+    const addText = (role, text, source, modelId = model, origin = null) => {
+        hasher.update(frame([role, modelId, origin]));
         const ends = new Map();
         const locate = (content, start, limit = text.length) => {
             let cursor = start;
             for (const part of sourceTextParts(content)) {
-                const value = part?.type === 'text' ? part.text : part?.type === 'thinking' ? part.thinking : null;
+                const value = part?.type === 'text' ? part.text : !responses && part?.type === 'thinking' ? part.thinking : null;
                 if (typeof value !== 'string' || !value.length) continue;
                 const found = text.indexOf(value, cursor);
                 if (found < cursor || found + value.length > limit) {
@@ -145,7 +180,7 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
         };
         const systemEnd = source?.systemPrefixLength || 0;
         if (source) {
-            if (systemEnd) locate(source.system, 0, systemEnd);
+            if (systemEnd) locate(source.system?.content ?? source.system, 0, systemEnd);
             locate(source.content, systemEnd);
         }
         if (systemEnd && systemEnd <= text.length && !ends.has(systemEnd)) ends.set(systemEnd, undefined);
@@ -174,14 +209,38 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
         // Frame the completed text by length so prompt text cannot imitate
         // structural delimiters between messages or non-text content.
         hasher.update(frame(['text', text]));
-        const parts = sourceTextParts(source?.content);
+    };
+    const addImages = (images, parts) => {
         const imageParts = parts.filter(part => ['image', 'image_url'].includes(part?.type));
-        const images = message.images || [];
         for (let i = 0; i < images.length; i++) {
             const control = imageParts.length === images.length ? imageParts[i]?.cache_control : undefined;
             atomic('image', images[i], control);
         }
         if (imageParts.length !== images.length && imageParts.some(part => part.cache_control !== undefined)) unmapped = true;
+    };
+
+    const wireTools = responses ? payload.tools || [] : current.userInputMessageContext?.tools || [];
+    // A filtered placeholder must not transfer its mark to the next tool.
+    const toolSources = responses && wireTools.length !== sourceInfo.tools?.length ? [] : sourceInfo?.tools;
+    let toolIndex = 0;
+    for (const tool of wireTools) {
+        const spec = responses ? tool : tool.toolSpecification;
+        if (!spec) continue; // cachePoint is a declaration, not prompt text
+        const source = toolSources?.[toolIndex++];
+        atomic('tool', spec, source?.cache_control);
+    }
+    markHistory();
+    if (responses) visitResponseInput(payload, sourceInfo, { addText, addImages, atomic, markHistory });
+    const entries = responses ? [] : [...(state.history || []), { userInputMessage: current }];
+    for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
+        const entry = entries[entryIndex];
+        const role = entry.userInputMessage ? 'user' : 'assistant';
+        const message = entry.userInputMessage || entry.assistantResponseMessage;
+        if (!message) continue;
+        const source = sourceInfo?.sourceFor?.(message);
+        const parts = sourceTextParts(source?.content);
+        addText(role, typeof message.content === 'string' ? message.content : '', source, message.modelId || model, message.origin || null);
+        addImages(message.images || [], parts);
         for (const [kind, values, sourceType, idField] of [
             ['tool_use', message.toolUses || [], 'tool_use', 'id'],
             ['tool_result', message.userInputMessageContext?.toolResults || [], 'tool_result', 'tool_use_id']
@@ -199,9 +258,7 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
                 || part.type === 'tool_result' && !message.userInputMessageContext?.toolResults?.some(value => value.toolUseId === part.tool_use_id)
                 || !['image', 'image_url', 'tool_use', 'tool_result'].includes(part.type)) unmapped = true;
         }
-        if (entryIndex < entries.length - 1 && profile.blocks.length) {
-            implicit.push({ index: profile.blocks.length - 1, ttlMs: defaultTtl });
-        }
+        if (entryIndex < entries.length - 1) markHistory();
         hasher.update(frame('end_message'));
     }
     if (policy === 'history') {

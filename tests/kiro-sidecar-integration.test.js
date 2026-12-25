@@ -14,7 +14,7 @@ import { KiroApiService } from '../src/providers/claude/claude-kiro.js';
 import KiroSidecar, { getKiroSidecar, getKiroSidecarTargetOrigins } from '../src/utils/kiro-sidecar.js';
 import logger from '../src/utils/logger.js';
 import { createFixture, binary, freePort, waitFor, readBody, localRequest, listen } from './helpers/kiro-sidecar-fixture.js';
-import { service, collect, frame, text, request, model, systemFieldFeatureKey, missingAssistantTurn } from './helpers/kiro-safety-fixtures.js';
+import { service, collect, frame, text, request, model, systemFieldFeatureKey, missingAssistantTurn, warmInstructionsFlag } from './helpers/kiro-safety-fixtures.js';
 
 let fixture, sidecar;
 const managers = new Set();
@@ -100,16 +100,22 @@ test('direct and Rust sidecar transports send CreateResponse headers and read SS
         const events = await collect(value.streamApiReal('generate', model, { ...request(), system: 'system context' },
             false, 0, { _transportContext: context }));
         expect(events).toContainEqual({ type: 'content', content: '你好' });
+        await value._kiroCreateResponseInstructions.pending;
     }
     expect(fixture.requests).toHaveLength(4);
-    for (const { url, headers } of [fixture.requests[0], fixture.requests[2]]) {
+    // The two transports can race the background feature request.
+    const features = fixture.requests.filter(entry => entry.url.startsWith('/featureConfiguration?'));
+    const responses = fixture.requests.filter(entry => entry.url === '/v1/responses');
+    expect(features).toHaveLength(2);
+    expect(responses.map(entry => entry.version)).toEqual(['1.1', '2.0']);
+    for (const { url, headers } of features) {
         const feature = new URL(url, fixture.url);
         expect(feature.pathname).toBe('/featureConfiguration');
         expect(feature.searchParams.get('origin')).toBe('AI_EDITOR');
         expect(headers['x-amzn-kiro-profile-arn']).toBe('arn:aws:codewhisperer:us-east-1:123456789012:profile/mock');
         expect(headers['x-amz-target']).toBeUndefined();
     }
-    for (const forwarded of [fixture.requests[1], fixture.requests[3]]) {
+    for (const forwarded of responses) {
         expect(forwarded.url).toBe('/v1/responses');
         expect(forwarded.headers).toMatchObject({
             'content-type': 'application/json', accept: 'text/event-stream',
@@ -124,6 +130,31 @@ test('direct and Rust sidecar transports send CreateResponse headers and read SS
             { role: 'user', content: 'hello' }
         ] });
     }
+});
+
+test('CreateResponse cache estimates follow the upstream endpoint across direct and Rust sidecar transports', async () => {
+    fixture.handler = (_req, res) => {
+        res.setHeader('content-type', 'text/event-stream');
+        res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
+        res.end('data: {"type":"response.completed","response":{"usage":{"input_tokens":7200,"output_tokens":6}}}\n\n');
+    };
+    const value = backend({ KIRO_REQUEST_API: 'create-response', KIRO_PROMPT_CACHE_MODE: 'estimate' });
+    value.buildCodewhispererRequest = KiroApiService.prototype.buildCodewhispererRequest;
+    const build = value._buildGenerationHttpRequest.bind(value);
+    value._buildGenerationHttpRequest = (...args) => ({ ...build(...args), url: `${fixture.url}/v1/responses` });
+    const run = async context => (await value.generateContent(model, {
+        metadata: { session_id: 'cache-transport' }, messages: [{ role: 'user', content: [
+            { type: 'text', text: 'stable prompt '.repeat(2000), cache_control: { type: 'ephemeral' } },
+            { type: 'text', text: 'fresh question' }
+        ] }]
+    }, { _transportContext: context })).usage;
+    const cold = await run({ kind: 'default' });
+    const warm = await run(sidecar.context);
+    expect(cold.cache_creation_input_tokens).toBeGreaterThan(0);
+    expect(warm.cache_read_input_tokens).toBe(cold.cache_creation_input_tokens);
+    expect(warm.input_tokens + warm.cache_read_input_tokens).toBe(7200);
+    expect(fixture.requests.map(entry => entry.version)).toEqual(['1.1', '2.0']);
+    for (const entry of fixture.requests) expect(entry.body.toString()).not.toMatch(/cache_control|_kiroCache/);
 });
 
 test('retries an HTTP 400 for disabled CreateResponse instructions through direct and Rust sidecar transports', async () => {
@@ -149,6 +180,7 @@ test('retries an HTTP 400 for disabled CreateResponse instructions through direc
         value.buildCodewhispererRequest = KiroApiService.prototype.buildCodewhispererRequest;
         const build = value._buildGenerationHttpRequest.bind(value);
         value._buildGenerationHttpRequest = (...args) => ({ ...build(...args), url: `${fixture.url}/v1/responses` });
+        await warmInstructionsFlag(value);
         const events = await collect(value.streamApiReal('generate', model, { ...request(), system: 'system context' },
             false, 0, { _transportContext: context }));
         expect(events).toContainEqual({ type: 'content', content: 'ok' });

@@ -4,6 +4,9 @@
 
 ## 默认生效的保护
 
+- 带系统提示的 OAuth CreateResponse 请求会在排队前异步查询 `/featureConfiguration`，并发请求共享同一次查询。发出生成请求时，只有当前凭证、配置文件标识（profile）、区域及端点匹配且缓存确认支持，才使用独立的 `instructions`。结果未知或已过期时，系统提示会按兼容格式放入 `input` 的首条用户消息。成功结果缓存 15 分钟，最后 1 分钟内有请求时提前更新，失败后退避 60 秒。上游明确拒绝独立字段时，当前凭证作用域继续使用兼容格式。
+- 使用可续期 OAuth 凭证生成回答时，如果尚未进入提前续期窗口，会安排一次后台续期。这个任务沿用 `KIRO_REFRESH_AHEAD_MINUTES` 和 `KIRO_REFRESH_JITTER_MS`，即使 `CRON_REFRESH_TOKEN` 关闭也生效。空闲期间不会循环续期，适配器失效会取消待执行的任务。已经过期的凭证仍需先完成刷新。
+- 控制台对话收到 `finish_reason=content_filter` 时会显示拒答提示，保留已经收到的正文。提示文字和空白回复不会写入后续对话。日志仅记录已识别的拒答类别，无法确定时显示 `other`。
 - `/cc/v1/messages` 与普通消息端点默认实时输出。`message_start.usage` 先提供估算值（开启缓存 `estimate` 模式时输入与缓存改为零占位），最终用量在 `message_delta.usage` 更新；要求起始事件携带最终输入用量的旧客户端可以显式开启缓冲。普通模式的本地输入估算在上游调用发起后交给独立线程，与上游等待重叠，起始用量继续等待该结果；`estimate` 模式仅在缺少必要上游用量时启动这项估算。缺失输出用量时，同样在线程中计算完整正文和各次完整工具参数，不累加任意 Token 片段的分词结果。完整原生用量优先。
 - 后台计数器复用一个线程和分词器，活动及排队任务合计最多 32 个、文本合计最多 32 Mi UTF-16 字符，活动任务期限 15 秒。线程不可用、任务超限或超时，使用原有长度估算并记录限频警告，不回到主线程同步分词；该退化结果仍属于本地估算。取消排队任务会释放文本，取消活动任务会停止对应线程，队列中的其它请求交给替代线程。退出服务时清理任务和线程。缓存前缀剖面的计数仍使用原有独立的有界哈希记忆。
 - `[Kiro Timing] Background input estimate` 记录后台输入计数的墙钟耗时，包含等待线程的时间；`[Kiro Stream] Upstream headers` 中的 `header hook` 仅表示兼容观察钩子的耗时，不再代表输入计数。`[Kiro Timing] Request body` 记录接收字节数、chunk 数、首片与结束的相对时间，以及拼接/解码、JSON 解析耗时；首片与结束均相对开始读取计算，原 `Request preparation.body` 总指标保留。这些值可区分接收等待与本地解析，但不能直接等同网络上传耗时。
@@ -62,6 +65,8 @@
 管理后台的“配置管理 → Kiro 模型与凭证”支持修改 `KIRO_DYNAMIC_MODELS`、`KIRO_MODEL_CACHE_TTL_MS`、`KIRO_REFRESH_AHEAD_MINUTES`、`KIRO_REFRESH_JITTER_MS` 和 `KIRO_REFRESH_WAIT_TIMEOUT_MS`。保存后自动重载；节点同名配置优先。后台保存会保留原配置文件中未编辑的字段，运行时账号池等内部状态不会写入配置文件。原文件无法读取或不是有效 JSON 对象时，保存失败并保留原文件。
 
 可在“配置管理 → 日志设置 → Kiro 请求追踪”启用 `KIRO_REQUEST_TRACE`（默认关闭）。点击“保存配置”后自动重载；将日志级别设为 `info` 或 `debug` 后，可在“实时日志”中查看后续请求的 `[Kiro Trace]`。
+
+`[Kiro Trace]` 的 `featureConfig` 区分首次查询或已过期（`miss`）、共享查询（`pending`）、命中（`hit`）、提前更新（`refresh`）、失败退避（`backoff`）和独立字段被拒（`rejected`）。`featureCheckMs` 计量检查缓存和启动探测的同步开销，`queueMs` 计量排队耗时，`dispatchMs` 是开始向上游发送生成请求时距请求起点的时间。实际发起的探测完成后另记 `[Kiro Feature]`，用 `requestId` 和 `attempt` 关联发起请求。它的 `durationMs` 可以和生成重叠，无法直接加到首字耗时上。
 
 | 配置 | 默认值 | 说明 |
 | --- | ---: | --- |

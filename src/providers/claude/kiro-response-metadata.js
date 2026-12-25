@@ -21,6 +21,17 @@ export function readKiroMetering(value) {
 export const isKiroReasoningExtraction = value => typeof value === 'string'
     && /^reasoning_?extraction$/i.test(value.trim());
 
+/** Only fixed categories may enter diagnostics. Later generic metadata can lack the original reason. */
+export function kiroRefusalLogCategory(metadata, previous) {
+    const category = readKiroRefusalDetails(metadata).category?.toLowerCase();
+    const reason = metadata.stopReason ?? metadata.stop_reason;
+    if (category === 'reasoning_extraction' || previous === 'reasoning_extraction') return 'reasoning_extraction';
+    if (category === 'policy' || previous === 'policy') return 'policy';
+    if (category === 'content_filter' || category === 'content_filtered'
+        || (typeof reason === 'string' && /^content_?filtered$/i.test(reason))) return 'content_filter';
+    return previous ?? 'other';
+}
+
 /** Map provider metadata to a structured Claude Messages refusal. */
 export function readKiroRefusalDetails(metadata) {
     const stopDetails = metadata.stopDetails ?? metadata.stop_details;
