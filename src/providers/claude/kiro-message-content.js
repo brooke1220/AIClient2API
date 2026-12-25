@@ -14,11 +14,29 @@ const IMAGE_FORMATS = new Map([
     ['image/gif', 'gif'], ['image/webp', 'webp']
 ]);
 
-const DOCUMENT_FORMATS = new Map([
-    ['application/pdf', 'pdf'], ['text/csv', 'csv'], ['application/msword', 'doc'],
-    ['application/vnd.ms-excel', 'xls'],
-    ['text/plain', 'txt'], ['text/markdown', 'md']
-]);
+// CreateResponse accepts the editor's extensions. The older DocumentBlock
+// contract only lists PDF, CSV, DOC, XLS, TXT and Markdown.
+export const KIRO_DOCUMENT_MIME_TYPES = Object.freeze({
+    pdf: 'application/pdf', csv: 'text/csv', doc: 'application/msword',
+    xls: 'application/vnd.ms-excel', txt: 'text/plain', md: 'text/markdown',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', html: 'text/html'
+});
+const DOCUMENT_FORMATS = new Map(Object.entries(KIRO_DOCUMENT_MIME_TYPES).map(([ext, mime]) => [mime, ext]));
+const RESPONSES_ONLY_FORMATS = new Set(['docx', 'xlsx', 'html']);
+
+/** Normalize only inline OpenAI files. Remote references never trigger a download. */
+export function kiroDocumentFromOpenAIFile(file) {
+    const data = file?.file_data;
+    if (typeof data !== 'string' || !data) {
+        return { type: 'text', text: '[File was not forwarded. Provide inline base64 file_data.]' };
+    }
+    const title = typeof file.filename === 'string' ? file.filename : '';
+    const header = data.match(/^data:([^;,]+)(?:;[^,]*)?;base64,/i);
+    const ext = title.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase();
+    const mime = header?.[1] ?? (Object.hasOwn(KIRO_DOCUMENT_MIME_TYPES, ext) ? KIRO_DOCUMENT_MIME_TYPES[ext] : '');
+    return { type: 'document', title, source: { type: 'base64', media_type: mime, data: header ? data.slice(header[0].length) : data } };
+}
 
 function convertImage(block) {
     let mediaType;
@@ -40,19 +58,24 @@ function convertImage(block) {
     return { image: { format, source: { bytes: data } } };
 }
 
-function convertDocument(block, index) {
+function convertDocument(block, index, createResponse) {
     const source = block.source;
     if (source?.type !== 'base64') return { reason: 'only base64 document sources are supported' };
     const format = typeof source.media_type === 'string' && DOCUMENT_FORMATS.get(source.media_type.toLowerCase());
-    if (!format) return { reason: 'missing or unsupported document media type' };
-    if (typeof source.data !== 'string' || !source.data || !/^[A-Za-z0-9+/]*={0,2}$/.test(source.data) || source.data.length % 4 === 1) {
+    if (!format || (!createResponse && RESPONSES_ONLY_FORMATS.has(format))) {
+        return { reason: 'missing or unsupported document media type' };
+    }
+    const data = source.data;
+    if (typeof data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
         return { reason: 'missing or invalid document data' };
     }
-    const bytes = Buffer.from(source.data, 'base64');
-    const canonical = bytes.toString('base64');
-    if (!bytes.length || canonical.replace(/=+$/u, '') !== source.data.replace(/=+$/u, '')) {
+    // Only the last quartet can need padding. Avoid decoding and copying the whole attachment.
+    const tail = data.slice(-((data.length % 4) || 4));
+    const padded = Buffer.from(tail, 'base64').toString('base64');
+    if (padded !== tail && padded.replace(/=+$/u, '') !== tail) {
         return { reason: 'missing or invalid document data' };
     }
+    const canonical = data + padded.slice(tail.length);
 
     let name = typeof block.title === 'string' ? block.title : '';
     name = name.replace(/\\/gu, '/').split('/').at(-1).replace(/[\u0000-\u001f\u007f]/gu, ' ').trim();
@@ -66,11 +89,12 @@ function appendNote(text, note) {
     return text ? `${text}\n${note}` : note;
 }
 
-function extractContent(content, { keepImages, imageOffset = 0, inToolResult = false, toolUseId } = {}) {
+function extractContent(content, { keepImages, createResponse, imageOffset = 0, documentOffset = 0, inToolResult = false, toolUseId } = {}) {
     const result = { text: '', images: [], documents: [], toolResults: [], imageCount: 0, omittedImageCount: 0, unsupportedImageCount: 0 };
     const seenToolIds = new Set();
     const attachedNumbers = [];
     const unsupportedReasons = new Set();
+    const unsupportedDocumentReasons = new Set();
     // Notes are collected and appended after the loop: appending inline would run
     // a note together with the next text block ("...not forwarded.]please look").
     const unsupportedKinds = [];
@@ -106,14 +130,13 @@ function extractContent(content, { keepImages, imageOffset = 0, inToolResult = f
             }
         } else if (block?.type === 'document') {
             directDocumentCount++;
-            const converted = convertDocument(block, result.documents.length);
+            const converted = convertDocument(block, documentOffset + result.documents.length, createResponse);
             if (converted.document) {
                 result.documents.push(converted.document);
-                attachedDocumentNumbers.push(result.documents.length);
+                attachedDocumentNumbers.push(documentOffset + result.documents.length);
             } else {
                 directUnsupportedDocumentCount++;
-                unsupportedReasons.add(converted.reason);
-                if (!inToolResult) unsupportedKinds.push('document');
+                unsupportedDocumentReasons.add(converted.reason);
             }
         } else if (block?.type === 'tool_result' && !inToolResult) {
             // Keep the existing first-result-wins policy, before extracting images:
@@ -121,7 +144,8 @@ function extractContent(content, { keepImages, imageOffset = 0, inToolResult = f
             if (seenToolIds.has(block.tool_use_id)) continue;
             seenToolIds.add(block.tool_use_id);
             const toolContent = extractContent(block.content, {
-                keepImages, imageOffset: imageOffset + result.images.length,
+                keepImages, createResponse, imageOffset: imageOffset + result.images.length,
+                documentOffset: documentOffset + result.documents.length,
                 inToolResult: true, toolUseId: block.tool_use_id
             });
             const failed = block.is_error === true;
@@ -159,18 +183,19 @@ function extractContent(content, { keepImages, imageOffset = 0, inToolResult = f
     if (inToolResult && directDocumentCount > 0) {
         const details = [];
         if (attachedDocumentNumbers.length) details.push(`${attachedDocumentNumbers.length} attached to this message as document(s) ${attachedDocumentNumbers.join(', ')}`);
-        if (directUnsupportedDocumentCount) details.push(`${directUnsupportedDocumentCount} not forwarded (${[...unsupportedReasons].join('; ')})`);
+        if (directUnsupportedDocumentCount) details.push(`${directUnsupportedDocumentCount} not forwarded (${[...unsupportedDocumentReasons].join('; ')})`);
         result.text = appendNote(result.text, `[Tool ${toolUseId} returned ${directDocumentCount} document(s): ${details.join('; ')}.]`);
     } else if (!inToolResult) {
         if (directOmittedCount) result.text = appendNote(result.text, `[此消息包含 ${directOmittedCount} 张图片，已在历史记录中省略]`);
         if (directUnsupportedCount) result.text = appendNote(result.text, `[${directUnsupportedCount} image(s) not forwarded: ${[...unsupportedReasons].join('; ')}.]`);
+        if (directUnsupportedDocumentCount) result.text = appendNote(result.text, `[${directUnsupportedDocumentCount} document(s) not forwarded: ${[...unsupportedDocumentReasons].join('; ')}.]`);
     }
     return result;
 }
 
 /** Convert user content without mutating the caller or moving binary data into text. */
-export function convertKiroUserContent(content, { keepImages = true } = {}) {
-    return extractContent(content, { keepImages });
+export function convertKiroUserContent(content, { keepImages = true, createResponse = false } = {}) {
+    return extractContent(content, { keepImages, createResponse });
 }
 
 /** Count only images that survived conversion and optional payload-history trimming. */

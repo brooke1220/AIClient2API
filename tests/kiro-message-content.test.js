@@ -69,6 +69,9 @@ describe('shared Kiro user-content conversion', () => {
     });
     test.each([
         document('', 'text/plain'),
+        document('QQ=', 'text/plain'),
+        document('Zm9vZ', 'text/plain'),
+        document('Zh==', 'text/plain'),
         document('not-valid-base64!', 'text/plain'),
         { type: 'document', title: 'remote.pdf', source: { type: 'url', url: 'https://example.invalid/file.pdf', media_type: 'application/pdf' } },
         document(FILE_DATA, 'application/octet-stream')
@@ -77,6 +80,14 @@ describe('shared Kiro user-content conversion', () => {
         expect(converted.documents).toEqual([]);
         expect(converted.text).toContain('document');
         expect(converted.text).not.toContain(FILE_DATA);
+    });
+    test('numbers inline and tool files across the whole turn and pads valid raw base64', () => {
+        const file = document('SGVsbG8', 'text/plain', '');
+        const converted = convertKiroUserContent([file, toolResult([file]), toolResult([file], { tool_use_id: 'second' })]);
+        expect(converted.documents.map(item => item.name)).toEqual(['attachment-1', 'attachment-2', 'attachment-3']);
+        expect(converted.documents.map(item => item.source.bytes)).toEqual([FILE_DATA, FILE_DATA, FILE_DATA]);
+        expect(converted.toolResults[0].content[0].text).toContain('document(s) 2');
+        expect(converted.toolResults[1].content[0].text).toContain('document(s) 3');
     });
     test.each([`data:image/png;base64,${DATA}`, { url: `data:image/png;base64,${DATA}` }])('OpenAI image_url %p uses the same extraction path', image_url => {
         expect(convertKiroUserContent([{ type: 'image_url', image_url }]).images).toEqual([kiroImage()]);

@@ -5,6 +5,8 @@ jest.mock('open', () => ({ __esModule: true, default: jest.fn() }));
 jest.mock('../src/utils/logger.js', () => ({ __esModule: true, default: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } }));
 
 import logger from '../src/utils/logger.js';
+import '../src/converters/register-converters.js';
+import { convertData } from '../src/convert/convert.js';
 import { KiroApiService } from '../src/providers/claude/claude-kiro.js';
 import { KiroCreateResponseStream, placeCreateResponseInstructionsInInput } from '../src/providers/claude/kiro-create-response.js';
 import { createKiroSessionContext } from '../src/providers/claude/kiro-session.js';
@@ -35,7 +37,7 @@ function backend(...events) {
     const adapter = jest.fn(async config => ({ status: 200, config, headers: { 'content-type': 'text/event-stream' }, data: Readable.from(chunks) }));
     const features = jest.fn(async config => ({ status: 200, config, data: { configuration: {} } }));
     value.axiosInstance = axios.create({ adapter: config => config.method === 'get' ? features(config) : adapter(config),
-        headers: { 'X-Amz-Target': 'LegacyTarget' } });
+        headers: { 'X-Amz-Target': 'LegacyTarget', 'x-amzn-codewhisperer-optout': 'false' } });
     value.profileArn = 'arn:aws:codewhisperer:us-east-1:123456789012:profile/mock';
     return { value, adapter, features };
 }
@@ -70,6 +72,7 @@ test('OAuth sends CreateResponse with independent instructions, history, tools a
     expect(featureRequest.headers.get('x-amzn-kiro-profile-arn')).toBe(value.profileArn);
     expect(featureRequest.headers.get('authorization')).toBe('Bearer mock-only');
     expect(featureRequest.headers.get('x-amz-target')).toBeNull();
+    expect(featureRequest.headers.get('x-amzn-codewhisperer-optout')).toBeNull();
     expect(adapter).toHaveBeenCalledTimes(1);
     const config = adapter.mock.calls[0][0];
     expect(config).toMatchObject({ url: 'https://runtime.us-east-1.kiro.dev/v1/responses', method: 'post', maxRedirects: 0, responseType: 'stream' });
@@ -145,6 +148,57 @@ test('CreateResponse keeps Grok 4.7 as the exact upstream model ID', async () =>
     expect(JSON.parse(adapter.mock.lastCall[0].data)).toMatchObject({
         model: 'grok-4.7', reasoning: { effort: 'xhigh' }, stream: true
     });
+});
+
+test('Grok discovery, system instructions and Responses attachments reach their separate endpoints', async () => {
+    const { value, adapter, features } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
+    value.config.KIRO_DYNAMIC_MODELS = true;
+    const original = value.axiosInstance.defaults.adapter;
+    const management = jest.fn(async config => ({ status: 200, config, data: { models: [{
+        modelId: 'grok-4.7', additionalModelRequestFieldsSchema: { properties: {
+            reasoning: { properties: { effort: { enum: ['medium', 'low'], default: 'low' } } }
+        } }
+    }] } }));
+    value.axiosInstance.defaults.adapter = config => config.url.startsWith('https://management.') ? management(config) : original(config);
+    features.mockResolvedValue(featureResponse(true));
+    await warmInstructionsFlag(value);
+    const file = { type: 'input_file', filename: 'index.html', file_data: 'data:text/html;base64,SGVsbG8=' };
+    const body = convertData({ model: 'grok-4.7', reasoning: { effort: 'max' }, instructions: 'user rules',
+        input: [{ role: 'user', content: [{ type: 'input_text', text: 'read this' }, file] }]
+    }, 'request', 'openaiResponses-custom', 'claude-kiro-oauth');
+    await value.generateContent(body.model, body);
+    expect(management).toHaveBeenCalledTimes(1);
+    const [lookup] = management.mock.calls[0];
+    expect(lookup.headers.get('x-amz-target')).toBe('KiroControlPlaneBearerService.ListAvailableModels');
+    expect(lookup.headers.get('x-amzn-codewhisperer-optout')).toBeNull();
+    expect(JSON.parse(lookup.data)).toMatchObject({ origin: 'AI_EDITOR', profileArn: value.profileArn });
+    const [generation] = adapter.mock.calls[0];
+    expect(generation.url).toBe('https://runtime.us-east-1.kiro.dev/v1/responses');
+    expect(generation.headers.get('x-amz-target')).toBeNull();
+    expect(generation.headers.get('x-amzn-kiro-origin')).toBe('AI_EDITOR');
+    expect(JSON.parse(generation.data)).toMatchObject({
+        model: 'grok-4.7', instructions: 'user rules', reasoning: { effort: 'medium' },
+        input: [{ role: 'user', content: [{ type: 'input_text', text: 'read this' }, file] }]
+    });
+    expect(JSON.stringify(logger.info.mock.calls)).not.toMatch(/SGVsbG8|user rules|mock-only/);
+});
+
+test.each([
+    ['docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    ['xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']
+])('Grok Chat Completions preserves raw %s files and explicit disabled thinking', async (ext, mime) => {
+    const { value, adapter } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
+    const body = convertData({
+        model: 'grok-4.7', messages: [{ role: 'user', content: [
+            { type: 'file', file: { filename: `input.${ext}`, file_data: 'SGVsbG8=' } }
+        ] }], extra_body: { anthropic: { thinking: { type: 'disabled' } } }
+    }, 'request', 'openai-custom', 'claude-kiro-oauth-secondary');
+    await collect(value.generateContentStream(body.model, body));
+    const sent = JSON.parse(adapter.mock.calls[0][0].data);
+    expect(sent.reasoning).toEqual({ effort: 'none' });
+    expect(sent.input).toEqual([{ role: 'user', content: [
+        { type: 'input_file', filename: `input.${ext}`, file_data: `data:${mime};base64,SGVsbG8=` }
+    ] }]);
 });
 
 test('streams signed reasoning and tool arguments once, using call ID instead of the SSE item ID', async () => {

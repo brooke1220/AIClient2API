@@ -1,13 +1,10 @@
 import { StringDecoder } from 'node:string_decoder';
 import { kiroIntegrityError, normalizeKiroStopReason } from './kiro-event-stream.js';
 import { isKiroReasoningExtraction } from './kiro-response-metadata.js';
+import { KIRO_DOCUMENT_MIME_TYPES } from './kiro-message-content.js';
 
 // Kiro inserts this between consecutive user turns, including the leading prompt turn.
 const MISSING_ASSISTANT_TURN = '(No assistant response was recorded for the preceding turn. This placeholder was inserted automatically to preserve message alternation — it is not a reply the assistant produced.)';
-const DOCUMENT_MIME_TYPES = {
-    pdf: 'application/pdf', csv: 'text/csv', doc: 'application/msword',
-    xls: 'application/vnd.ms-excel', txt: 'text/plain', md: 'text/markdown'
-};
 
 export function buildKiroCreateResponseBody(request, placeholderToolName, cacheSourceInfo) {
     const { conversationState: state, additionalModelRequestFields: fields } = request;
@@ -29,12 +26,13 @@ export function buildKiroCreateResponseBody(request, placeholderToolName, cacheS
                     parts.push({ type: 'input_image', image_url: `data:image/${image.format};base64,${image.source.bytes}` });
                 }
                 for (const document of documents || []) {
-                    const mimeType = DOCUMENT_MIME_TYPES[document.format];
-                    if (!mimeType || typeof document.source?.bytes !== 'string') continue;
+                    if (!Object.hasOwn(KIRO_DOCUMENT_MIME_TYPES, document.format)
+                        || typeof document.source?.bytes !== 'string' || !document.source.bytes) continue;
+                    const mimeType = KIRO_DOCUMENT_MIME_TYPES[document.format];
                     parts.push({ type: 'input_file', filename: `${document.name}.${document.format}`,
                         file_data: `data:${mimeType};base64,${document.source.bytes}` });
                 }
-                input.push({ role: 'user', content: parts });
+                if (parts.length) input.push({ role: 'user', content: parts });
             } else if (content) {
                 input.push({ role: 'user', content });
             }

@@ -233,7 +233,8 @@ describe('Kiro discovered capability configuration scope', () => {
         ['KIRO_OAUTH_CREDS_FILE_PATH', '/mock/replacement.json'],
         ['KIRO_OAUTH_CREDS_BASE64', Buffer.from('{"accessToken":"replacement"}').toString('base64')],
         ['KIRO_API_KEY', 'ksk_replacement'], ['KIRO_MODELS_URL', 'https://other.invalid/models'],
-        ['KIRO_BASE_URL', 'https://other.invalid/generate']
+        ['KIRO_BASE_URL', 'https://other.invalid/generate'], ['KIRO_CONTROL_PLANE_URL', 'https://other.invalid/'],
+        ['KIRO_REQUEST_API', 'create-response']
     ])('changing %s clears obsolete models and preserves active slots', async (field, value) => {
         const manager = pool({ KIRO_DYNAMIC_MODELS: true });
         const [a, b] = manager.providerStatus[TYPE]; b.config.isDisabled = true;

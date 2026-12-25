@@ -7,6 +7,8 @@ import { v4 as uuidv4 } from 'uuid';
 import logger from '../../utils/logger.js';
 import { BaseConverter } from '../BaseConverter.js';
 import { CodexConverter } from './CodexConverter.js';
+import { isKiroProviderType } from '../../providers/kiro-account-state.js';
+import { kiroDocumentFromOpenAIFile } from '../../providers/claude/kiro-message-content.js';
 import {
     extractAndProcessSystemMessages as extractSystemMessages,
     extractTextFromMessageContent as extractText,
@@ -61,10 +63,10 @@ export class OpenAIConverter extends BaseConverter {
     /**
      * 转换请求
      */
-    convertRequest(data, targetProtocol, requestId) {
+    convertRequest(data, targetProtocol, requestId, context = {}) {
         switch (targetProtocol) {
             case MODEL_PROTOCOL_PREFIX.CLAUDE:
-                return this.toClaudeRequest(data);
+                return this.toClaudeRequest(data, context);
             case MODEL_PROTOCOL_PREFIX.GEMINI:
                 return this.toGeminiRequest(data);
             case MODEL_PROTOCOL_PREFIX.OPENAI_RESPONSES:
@@ -163,7 +165,8 @@ export class OpenAIConverter extends BaseConverter {
     /**
      * OpenAI请求 -> Claude请求
      */
-    toClaudeRequest(openaiRequest) {
+    toClaudeRequest(openaiRequest, { toProvider } = {}) {
+        const kiro = isKiroProviderType(toProvider);
         const messages = openaiRequest.messages || [];
         const { systemInstruction, nonSystemMessages } = extractSystemMessages(messages);
 
@@ -209,6 +212,9 @@ export class OpenAIConverter extends BaseConverter {
                                 if (item.text) {
                                     content.push({ type: 'text', text: item.text.trim() });
                                 }
+                                break;
+                            case 'file':
+                                if (kiro && role === 'user') content.push(kiroDocumentFromOpenAIFile(item.file));
                                 break;
                             case 'image_url':
                                 if (item.image_url) {
@@ -362,6 +368,7 @@ export class OpenAIConverter extends BaseConverter {
             const type = String(extThinking.type || '').toLowerCase().trim();
             if (type === 'enabled') {
                 const thinkingCfg = { type: 'enabled' };
+                if (kiro && typeof extThinking.effort === 'string') thinkingCfg.effort = extThinking.effort.trim().toLowerCase();
                 if (extThinking.budget_tokens !== undefined) {
                     const n = parseInt(extThinking.budget_tokens, 10);
                     if (Number.isFinite(n)) {
@@ -373,9 +380,11 @@ export class OpenAIConverter extends BaseConverter {
                 const effortRaw = typeof extThinking.effort === 'string' ? extThinking.effort : '';
                 const effort = effortRaw.toLowerCase().trim();
                 const normalizedEffort = (effort === 'low' || effort === 'medium' || effort === 'high') ? effort : 'high';
-                claudeRequest.thinking = { type: 'adaptive', effort: normalizedEffort };
+                claudeRequest.thinking = kiro
+                    ? { type: 'adaptive', ...(effort && { effort }) }
+                    : { type: 'adaptive', effort: normalizedEffort };
             } else if (type === 'disabled') {
-                // Explicitly disabled: omit thinking config.
+                if (kiro) claudeRequest.thinking = { type: 'disabled' };
             }
         }
 

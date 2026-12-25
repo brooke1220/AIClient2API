@@ -6,17 +6,22 @@ function isRecord(value) {
 }
 
 function effortLevelsOf(schema) {
-    if (Array.isArray(schema.enum)) {
-        const levels = schema.enum.filter(value => typeof value === 'string' && value.length > 0 && value.length <= 32);
-        return levels.length ? [...new Set(levels)].slice(0, MAX_EFFORT_LEVELS) : undefined;
+    let values = schema.enum;
+    if (!Array.isArray(values) || !values.length) {
+        if (typeof schema.pattern !== 'string' || schema.pattern.length > 2048) return undefined;
+        values = schema.pattern.match(/^\^\((?:\?:)?([\w-]+(?:\|[\w-]+)*)\)\$$/u)?.[1].split('|');
     }
-    if (typeof schema.pattern !== 'string') return undefined;
-    const match = schema.pattern.match(/^\^\((?:\?:)?([\w-]+(?:\|[\w-]+)*)\)\$$/u);
-    return match ? [...new Set(match[1].split('|'))].slice(0, MAX_EFFORT_LEVELS) : undefined;
+    const levels = new Set();
+    for (const value of values || []) {
+        if (typeof value === 'string' && /^[\w-]{1,32}$/u.test(value)) levels.add(value);
+        if (levels.size >= MAX_EFFORT_LEVELS) break;
+    }
+    return [...levels];
 }
 
 /** Project only the small, validated subset of Kiro's model schema used for request shaping. */
 export function parseKiroModelCapabilities(model = {}) {
+    if (!isRecord(model)) return {};
     const schema = isRecord(model.additionalModelRequestFieldsSchema) ? model.additionalModelRequestFieldsSchema : undefined;
     let effort;
     for (const path of EFFORT_PATHS) {
@@ -34,10 +39,10 @@ export function parseKiroModelCapabilities(model = {}) {
     const toggleable = Array.isArray(type?.enum) && type.enum.includes('disabled') && type.enum.includes('adaptive');
     const thinking = toggleable ? {
         thinkingToggleable: true,
-        ...(typeof type.default === 'string' && { defaultThinkingEnabled: type.default !== 'disabled' })
+        ...(['adaptive', 'disabled'].includes(type.default) && { defaultThinkingEnabled: type.default === 'adaptive' })
     } : {};
     const fallbacks = Array.isArray(model.refusalFallbackModels)
-        ? model.refusalFallbackModels.map(item => item?.modelId).filter(value => typeof value === 'string' && value.length > 0).slice(0, 32)
+        ? model.refusalFallbackModels.map(item => item?.modelId).filter(value => typeof value === 'string' && value.length > 0 && value.length <= 256).slice(0, 32)
         : undefined;
 
     return {

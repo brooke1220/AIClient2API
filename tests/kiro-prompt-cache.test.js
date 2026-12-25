@@ -145,6 +145,20 @@ describe('deterministic Kiro prefix accounting', () => {
         expect(meter.prepare(fileProfile('SGVsbG8='), 'same').read).toBeGreaterThan(0);
         expect(meter.prepare(fileProfile('V29ybGQ='), 'same').read).toBe(0);
     });
+    test('CreateResponse file bytes affect the prefix without sending base64 to the text tokenizer', () => {
+        const count = jest.fn(text => text.length);
+        const fileProfile = data => buildKiroCacheProfile({
+            model, input: [{ role: 'user', content: [
+                { type: 'input_file', filename: 'notes.txt', file_data: `data:text/plain;base64,${data}` }
+            ] }]
+        }, { turns: [{ end: 1, content: [{ type: 'document', cache_control: cc() }] }], declarations: [cc()] }, config, count);
+        const first = fileProfile('SGVsbG8=');
+        expect(first.total).toBe(2);
+        meter.prepare(first, 'same').commit();
+        expect(meter.prepare(fileProfile('SGVsbG8='), 'same').read).toBe(2);
+        expect(meter.prepare(fileProfile('V29ybGQ='), 'same').read).toBe(0);
+        expect(count).not.toHaveBeenCalled();
+    });
     const build = parts => {
         const wire = { modelId: model, origin: 'IDE', content: parts.map(part => part.text).join('') };
         return buildKiroCacheProfile({ conversationState: { conversationId: 'memo', currentMessage: { userInputMessage: wire } } },

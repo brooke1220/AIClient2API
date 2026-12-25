@@ -150,7 +150,15 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
     };
     const atomic = (kind, value, control, group) => {
         hasher.update(frame([kind, value]));
-        const tokens = kind === 'image' ? ESTIMATED_IMAGE_TOKENS : count(JSON.stringify(value));
+        let tokens;
+        if (kind === 'image') tokens = ESTIMATED_IMAGE_TOKENS;
+        else if (kind === 'file') {
+            // Match token-utils' decoded-size estimate. Tokenizing the base64
+            // transport encoding synchronously is expensive and overcounts files.
+            const data = value.file_data ?? value.source?.bytes ?? '';
+            const length = value.file_data ? data.length - data.indexOf(',') - 1 : data.length;
+            tokens = Math.ceil(length * 0.75 / 4);
+        } else tokens = count(JSON.stringify(value));
         const index = addBlock(hasher.copy().digest('hex'), tokens, group);
         addPoint(index, control);
         return index;

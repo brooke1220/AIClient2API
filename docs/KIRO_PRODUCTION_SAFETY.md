@@ -104,9 +104,10 @@
 | `KIRO_TRIM_HISTORY` | false | 显式开启后才能裁剪较旧的完整对话轮次；保留开头的 priming 对话和最近轮次，修复孤立工具结果，并添加省略提示。不会截短当前输入或工具参数，仍超限则返回 413。 |
 | `KIRO_HISTORY_IMAGE_MESSAGE_WINDOW` | 5 | 保留图片的历史消息距末尾最大距离，按过滤空消息、合并同角色消息后的序列计算，含 assistant 消息，不等于用户轮次数。`0` 只省略历史图片，当前消息图片仍保留；无效值回退默认。超窗口的图片留省略说明，不静默丢弃。 |
 | `KIRO_ENABLE_INFERENCE_CONFIG` | true | 将 `max_tokens`、`temperature`、`top_p` 映射到上游 `inferenceConfig`；保留 `temperature=0`。不支持该字段的自定义端点可关闭。参数仍需合法。 |
-| `KIRO_DYNAMIC_MODELS` | false | 开启账号隔离的动态模型列表和能力读取；成功发现且缓存未过期时，账号池据此过滤不支持模型的账号（包括已知别名）。发现失败或过期不把静态回退列表当成账号能力。 |
+| `KIRO_DYNAMIC_MODELS` | false | 按账号和请求协议缓存可用模型、上下文限制、推理档位和思考开关。账号池只使用有效的动态结果过滤模型和别名。查询失败时请求沿用本地模型配置。 |
 | `KIRO_MODEL_CACHE_TTL_MS` | 300000 | 动态元数据缓存 TTL；失败回退最多缓存 30 秒。0 禁用结果缓存，仍合并同时发起的相同读取。 |
-| `KIRO_MODELS_URL` | 未设置 | 覆盖模型发现 URL；API Key 的模型列表契约需单独验证，API Key 模式未提供该 URL 时保持静态列表。 |
+| `KIRO_CONTROL_PLANE_URL` | `https://management.{{region}}.kiro.dev/` | OAuth 动态模型查询使用 AWS JSON 1.0 POST，目标为 `KiroControlPlaneBearerService.ListAvailableModels`。CreateResponse 使用 `AI_EDITOR`，旧生成协议使用 `KIRO_CLI`。 |
+| `KIRO_MODELS_URL` | 未设置 | 显式配置时优先使用原有 REST GET 模型列表接口。API Key 模式未配置该地址时保持静态列表。自定义地址会接收授权头，请仅配置可信端点。 |
 | `KIRO_API_KEY_RUNTIME_ENABLED` | false | 显式开启 API Key CLI runtime 路由；不会默认迁移现有 API Key 流量。 |
 | `KIRO_API_KEY_BASE_URL` | 未设置 | 显式配置 API Key runtime URL，也会启用该路径。开启时使用 CLI origin、对应内容类型，并去除 profileArn。 |
 

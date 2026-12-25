@@ -18,9 +18,61 @@ describe('opt-in, isolated model capability discovery', () => {
         expect(backend.axiosInstance.request).toHaveBeenCalledTimes(1); expect(second.models[0].name).toBe('new-model');
         first.models[0].name = 'mutated'; expect((await backend.listModels()).models[0].name).toBe('new-model');
     });
+    test.each([
+        ['create-response', 'AI_EDITOR'], ['generate-assistant-response', 'KIRO_CLI']
+    ])('uses the control-plane RPC and matching origin for %s', async (api, origin) => {
+        const backend = service([], { KIRO_DYNAMIC_MODELS: true, KIRO_REQUEST_API: api });
+        backend.profileArn = 'arn:aws:codewhisperer:us-east-1:123:profile/test';
+        backend.axiosInstance = { request: jest.fn(async () => ({ data: { models: [{ modelId: 'schema-model' }] } })) };
+        await backend.listModels();
+        const [request] = backend.axiosInstance.request.mock.calls[0];
+        expect(request.method).toBe('post');
+        expect(request.url).toBe('https://management.us-east-1.kiro.dev/');
+        expect(request.data).toEqual({ origin, maxResults: 50, profileArn: backend.profileArn });
+        expect(request.maxRedirects).toBe(0);
+        expect(request.headers).toMatchObject({
+            Authorization: 'Bearer mock-only',
+            'Content-Type': 'application/x-amz-json-1.0',
+            'x-amz-target': 'KiroControlPlaneBearerService.ListAvailableModels'
+        });
+    });
+    test('keeps configured REST list endpoints on GET and separates their pagination from RPC', async () => {
+        const backend = service([], { KIRO_DYNAMIC_MODELS: true, KIRO_MODELS_URL: 'https://example.invalid/models?custom=1' });
+        backend.accessToken = 'ksk_mock';
+        backend.axiosInstance = { request: jest.fn()
+            .mockResolvedValueOnce({ data: { models: [{ modelId: 'a' }], nextToken: 'page2' } })
+            .mockResolvedValueOnce({ data: { models: [{ modelId: 'b' }] } }) };
+        expect((await backend.listModels()).models.map(item => item.name)).toEqual(['a', 'b']);
+        const [second] = backend.axiosInstance.request.mock.calls[1];
+        expect(second).toMatchObject({ method: 'get', headers: { tokentype: 'API_KEY', 'x-amz-target': null } });
+        expect(second.data).toBeUndefined();
+        expect(Object.fromEntries(new URL(second.url).searchParams)).toEqual({
+            custom: '1', origin: 'AI_EDITOR', maxResults: '50', nextToken: 'page2'
+        });
+    });
+    test('keeps the configured management path and isolates capabilities by origin', async () => {
+        const backend = service([], { KIRO_DYNAMIC_MODELS: true, KIRO_CONTROL_PLANE_URL: 'https://mock.invalid/management/' });
+        backend.axiosInstance = { request: jest.fn(async () => ({ data: { models: [{ modelId: 'x' }] } })) };
+        await backend.listModels();
+        backend.config.KIRO_REQUEST_API = 'create-response';
+        await backend.listModels();
+        expect(backend.axiosInstance.request.mock.calls.map(([config]) => [config.url, config.data.origin])).toEqual([
+            ['https://mock.invalid/management/', 'KIRO_CLI'], ['https://mock.invalid/management/', 'AI_EDITOR']
+        ]);
+    });
     test.each(['accessToken', 'region', 'profileArn'])('changed %s cannot reuse another identity cache entry', async key => {
         const backend = service([], { KIRO_DYNAMIC_MODELS: true }); backend.axiosInstance = { request: jest.fn(async () => ({ data: { models: [{ modelId: 'x' }] } })) };
-        await backend.listModels(); backend[key] = 'changed'; await backend.listModels(); expect(backend.axiosInstance.request).toHaveBeenCalledTimes(2);
+        await backend.listModels();
+        backend[key] = key === 'region' ? 'eu-west-1' : 'changed';
+        await backend.listModels();
+        expect(backend.axiosInstance.request).toHaveBeenCalledTimes(2);
+    });
+    test('does not build a management URL for an invalid region', async () => {
+        const backend = service([], { KIRO_DYNAMIC_MODELS: true });
+        backend.region = 'invalid/region';
+        backend.axiosInstance = { request: jest.fn() };
+        expect((await backend.listModels()).models.map(item => item.name)).toContain('grok-4.7');
+        expect(backend.axiosInstance.request).not.toHaveBeenCalled();
     });
     test('pagination loops fail safely to the configured list without changing account health', async () => {
         const backend = service([], { KIRO_DYNAMIC_MODELS: true }); backend.axiosInstance = { request: jest.fn(async () => ({ data: { models: [{ modelId: 'x' }], nextToken: 'same' } })) };
@@ -56,12 +108,23 @@ describe('opt-in, isolated model capability discovery', () => {
     });
     test('pagination keeps the authentication captured by its cache key', async () => {
         const backend = service([], { KIRO_DYNAMIC_MODELS: true });
+        backend.profileArn = 'original-profile';
+        backend.authMethod = 'enterprise';
         backend.axiosInstance = { request: jest.fn(async config => {
-            if (!config.url.includes('nextToken')) { backend.accessToken = 'rotated'; return { data: { models: [{ modelId: 'a' }], nextToken: 'next' } }; }
+            if (!config.data.nextToken) {
+                backend.accessToken = 'rotated';
+                backend.profileArn = 'new-profile';
+                backend.authMethod = 'social';
+                return { data: { models: [{ modelId: 'a' }], nextToken: 'next' } };
+            }
             return { data: { models: [{ modelId: 'b' }] } };
         }) };
         await backend.listModels();
         expect(backend.axiosInstance.request.mock.calls.map(([config]) => config.headers.Authorization)).toEqual(['Bearer mock-only', 'Bearer mock-only']);
+        expect(backend.axiosInstance.request.mock.calls.map(([config]) => config.data.nextToken)).toEqual([undefined, 'next']);
+        expect(backend.axiosInstance.request.mock.calls[1][0]).toMatchObject({
+            data: { profileArn: 'original-profile' }, headers: { tokentype: 'EXTERNAL_IDP' }
+        });
     });
     test('an in-flight discovery publishes its original configuration scope after a configuration edit', async () => {
         const manager = { updateKiroModelCapabilities: jest.fn() };

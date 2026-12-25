@@ -8,6 +8,7 @@ import { BaseConverter } from '../BaseConverter.js';
 import { CodexConverter } from './CodexConverter.js';
 import { MODEL_PROTOCOL_PREFIX } from '../../utils/common.js';
 import { isKiroProviderType } from '../../providers/kiro-account-state.js';
+import { kiroDocumentFromOpenAIFile } from '../../providers/claude/kiro-message-content.js';
 import {
     extractAndProcessSystemMessages as extractSystemMessages,
     extractTextFromMessageContent as extractText,
@@ -451,7 +452,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
         };
     }
 
-    _responsesContentToClaudeBlocks(content, role = 'user') {
+    _responsesContentToClaudeBlocks(content, role = 'user', kiro = false) {
         if (content === null || content === undefined) {
             return [];
         }
@@ -493,6 +494,10 @@ export class OpenAIResponsesConverter extends BaseConverter {
                 continue;
             }
             if (partType === 'input_file') {
+                if (kiro && role === 'user') {
+                    blocks.push(kiroDocumentFromOpenAIFile(part));
+                    continue;
+                }
                 const fileLabel = part.filename || part.file_id || part.file_url || 'file';
                 blocks.push({ type: 'text', text: `[File: ${fileLabel}]` });
                 continue;
@@ -518,7 +523,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
         return { _raw_arguments: parsed };
     }
 
-    _normalizeToolOutput(output) {
+    _normalizeToolOutput(output, kiro = false) {
         if (output === null || output === undefined) {
             return '';
         }
@@ -541,6 +546,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
                     return [{ type: 'text', text: '[Tool output image was not forwarded: provide a base64 data URL or an HTTP(S) image URL; file_id images are not supported.]' }];
                 }
                 if (part?.type === 'input_file') {
+                    if (kiro) return [kiroDocumentFromOpenAIFile(part)];
                     return [{ type: 'text', text: '[Tool output file was not forwarded: file inputs are not supported in tool results.]' }];
                 }
                 if (part?.type === 'input_text' || part?.type === 'output_text' || part?.type === 'text' || typeof part === 'string') {
@@ -643,6 +649,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
      * 将 OpenAI Responses 请求转换为 Claude 请求
      */
     toClaudeRequest(responsesRequest, { toProvider } = {}) {
+        const kiro = isKiroProviderType(toProvider);
         const claudeSpec = getModelDefaultSpec(responsesRequest.model, 'claude-custom');
         const claudeRequest = {
             model: responsesRequest.model,
@@ -670,7 +677,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
         if (thinking) {
             claudeRequest.thinking = thinking;
             // Kiro's native path uses effort; retain the budget for legacy models.
-            if (isKiroProviderType(toProvider) && thinking.type === 'enabled') {
+            if (kiro && thinking.type === 'enabled') {
                 claudeRequest.reasoning_effort = String(responsesRequest.reasoning.effort).toLowerCase().trim();
             }
         }
@@ -703,7 +710,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
                         this._pushClaudeMessage(
                             claudeRequest.messages,
                             item.role,
-                            this._responsesContentToClaudeBlocks(item.content, item.role)
+                            this._responsesContentToClaudeBlocks(item.content, item.role, kiro)
                         );
                         break;
 
@@ -720,7 +727,7 @@ export class OpenAIResponsesConverter extends BaseConverter {
                         this._pushClaudeMessage(claudeRequest.messages, 'user', [{
                                 type: 'tool_result',
                                 tool_use_id: item.call_id,
-                                content: this._normalizeToolOutput(item.output)
+                                content: this._normalizeToolOutput(item.output, kiro)
                             }]);
                         break;
 

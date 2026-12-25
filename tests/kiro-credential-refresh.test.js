@@ -680,7 +680,7 @@ describe('health probes with dynamic model discovery', () => {
         const manager = pool([{ uuid: 'account', ...state }]);
         const value = backend(manager, 60);
         value.config.KIRO_DYNAMIC_MODELS = true;
-        value.axiosInstance.request.mockImplementation(async config => config.method === 'get'
+        value.axiosInstance.request.mockImplementation(async config => config.headers['x-amz-target'] === 'KiroControlPlaneBearerService.ListAvailableModels'
             ? { data: { models: [{ modelId: model }] } }
             : { data: Readable.from([text('answer')]) });
         const events = await collect(value.generateContentStream(model, request(), {

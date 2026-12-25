@@ -14,6 +14,7 @@ token-store.json
 usage-cache.json
 configs/pwd
 *_oauth_creds.json
+/configs/kiro/**/*.json
 *-auth-token.json
 *_codex-*.json
 api-potluck-keys.json

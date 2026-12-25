@@ -74,4 +74,14 @@ describe('Kiro model capability schema projection', () => {
         expect(parsed.effortLevels).toHaveLength(32);
         expect(parsed.refusalFallbackModels).toHaveLength(32);
     });
+
+    test('applies the same bounds to patterns and ignores undeclared thinking defaults', () => {
+        const parsed = parseKiroModelCapabilities({
+            additionalModelRequestFieldsSchema: { properties: {
+                reasoning: { properties: { effort: { enum: [], pattern: `^(low|${'x'.repeat(33)}|high)$` } } },
+                thinking: { properties: { type: { enum: ['disabled', 'adaptive'], default: 'other' } } }
+            } }
+        });
+        expect(parsed).toEqual({ effortLevels: ['low', 'high'], effortSchemaPath: 'reasoning', thinkingToggleable: true });
+    });
 });

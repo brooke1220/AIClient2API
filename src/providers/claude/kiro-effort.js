@@ -34,7 +34,7 @@ const GPT_EFFORT_MODELS = new Set([
 
 // Local CreateResponse mapping for Grok uses the Responses-style
 // reasoning.effort field, separate from Claude's output_config/thinking schema.
-const GROK_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const GROK_EFFORT_LEVELS = new Set(['none', ...EFFORT_ORDER]);
 const GROK_EFFORT_MODELS = new Set(['grok-4.7']);
 
 function normalizeModel(model) {
@@ -48,39 +48,41 @@ export function isKiroAlwaysOnThinkingModel(model) {
 }
 
 /** Step down to the nearest supported level; unknown values keep the medium default. */
-function fallbackEffort(requestedEffort, supportedLevels) {
+function fallbackEffort(requestedEffort, supportedLevels, defaultLevel = 'medium') {
     for (let index = EFFORT_ORDER.indexOf(requestedEffort) - 1; index >= 0; index--) {
         if (supportedLevels.has(EFFORT_ORDER[index])) return EFFORT_ORDER[index];
     }
-    return 'medium';
+    return defaultLevel;
 }
 
-function dynamicModelRequestFields(modelInfo, thinking, outputConfig, reasoningEffort, createResponse) {
-    if (!Array.isArray(modelInfo?.effortLevels) || modelInfo.effortLevels.length === 0
-        || !['output_config', 'reasoning'].includes(modelInfo.effortSchemaPath)) return undefined;
-    const supported = new Set(modelInfo.effortLevels.filter(value => typeof value === 'string' && value.length > 0));
+function dynamicModelRequestFields(model, modelInfo, thinking, outputConfig, reasoningEffort, createResponse) {
+    const path = modelInfo.effortSchemaPath;
+    const supported = new Set(['output_config', 'reasoning'].includes(path) && Array.isArray(modelInfo.effortLevels)
+        ? modelInfo.effortLevels : []);
     const thinkingType = String(thinking?.type || '').toLowerCase().trim();
     const thinkingActive = thinkingType === 'enabled' || thinkingType === 'adaptive';
-    const effortLevels = createResponse && thinkingType === 'disabled'
-        ? [...supported].filter(value => value !== 'xhigh' && value !== 'max') : [...supported];
     const requested = resolveKiroRequestedEffort(thinking, outputConfig, reasoningEffort);
-    let effort = '';
-    if (requested && effortLevels.includes(requested)) {
-        effort = requested;
-    } else if (requested && EFFORT_ORDER.includes(requested)) {
-        const requestedIndex = EFFORT_ORDER.indexOf(requested);
-        effort = [...effortLevels].filter(value => EFFORT_ORDER.indexOf(value) >= 0
-            && EFFORT_ORDER.indexOf(value) < requestedIndex).at(-1) || '';
-    }
-    if (!effort && requested !== 'none' && (requested || thinkingActive)) {
-        effort = effortLevels.includes(modelInfo.defaultEffortLevel) ? modelInfo.defaultEffortLevel : effortLevels.at(-1) || '';
-    }
-
+    const disabled = thinkingType === 'disabled' || requested === 'none';
     const fields = {};
-    if (effort) fields[createResponse ? 'reasoning' : modelInfo.effortSchemaPath] = { effort };
-    if (modelInfo.thinkingToggleable && (thinkingActive || thinkingType === 'disabled')) {
-        fields.thinking = { type: thinkingType === 'disabled' ? 'disabled' : 'adaptive' };
+    if (modelInfo.thinkingToggleable && (thinkingActive || disabled)) {
+        fields.thinking = { type: disabled ? 'disabled' : 'adaptive' };
+        if (createResponse && disabled) {
+            supported.delete('xhigh');
+            supported.delete('max');
+        }
     }
+    let effort;
+    if (disabled && path === 'reasoning' && !modelInfo.thinkingToggleable) {
+        if (supported.has('none')) effort = 'none';
+    } else if (requested !== 'none' && (requested || thinkingActive)) {
+        // Enum order is not a ranking. Leave unknown defaults up to the server.
+        const localDefault = GROK_EFFORT_MODELS.has(model) || GPT_EFFORT_MODELS.has(model) ? 'high'
+            : CLAUDE_EFFORT_LEVELS.has(model) ? 'medium' : '';
+        const preferred = modelInfo.defaultEffortLevel || localDefault;
+        effort = supported.has(requested) ? requested
+            : fallbackEffort(requested, supported, supported.has(preferred) ? preferred : '');
+    }
+    if (effort) fields[createResponse ? 'reasoning' : path] = { effort };
     return Object.keys(fields).length ? fields : undefined;
 }
 
@@ -101,8 +103,11 @@ export function resolveKiroRequestedEffort(thinking, outputConfig = null, reason
  */
 export function buildKiroAdditionalModelRequestFields(model, thinking, outputConfig = null, reasoningEffort = null, { createResponse = false, modelInfo = null } = {}) {
     const normalizedModel = normalizeModel(model);
-    const dynamicFields = dynamicModelRequestFields(modelInfo, thinking, outputConfig, reasoningEffort, createResponse);
-    if (dynamicFields) return dynamicFields;
+    // An empty result from a valid schema must not reintroduce unsupported static fields.
+    if (modelInfo?.thinkingToggleable || (Array.isArray(modelInfo?.effortLevels) && modelInfo.effortLevels.length
+        && ['output_config', 'reasoning'].includes(modelInfo.effortSchemaPath))) {
+        return dynamicModelRequestFields(normalizedModel, modelInfo, thinking, outputConfig, reasoningEffort, createResponse);
+    }
     if (GPT_EFFORT_MODELS.has(normalizedModel)) {
         // Keep the pre-existing GPT behavior; the new thinking.effort fallback
         // belongs to Claude compatibility, not another model family's namespace.
@@ -119,14 +124,14 @@ export function buildKiroAdditionalModelRequestFields(model, thinking, outputCon
     }
 
     if (GROK_EFFORT_MODELS.has(normalizedModel)) {
-        const value = reasoningEffort || outputConfig?.effort || (thinking?.type === 'enabled' || thinking?.type === 'adaptive' ? thinking?.effort : null);
-        const explicitEffort = typeof value === 'string' ? value.toLowerCase().trim() : '';
+        const explicitEffort = resolveKiroRequestedEffort(thinking, outputConfig, reasoningEffort);
+        const type = String(thinking?.type || '').toLowerCase().trim();
         let effort = '';
-        if (thinking?.type === 'disabled') {
+        if (type === 'disabled') {
             effort = 'none';
         } else if (explicitEffort) {
             effort = GROK_EFFORT_LEVELS.has(explicitEffort) ? explicitEffort : 'high';
-        } else if (thinking?.type === 'enabled' || thinking?.type === 'adaptive') {
+        } else if (type === 'enabled' || type === 'adaptive') {
             // Kiro's Grok 4.7 picker shows `Default: High` when no slider
             // value is supplied. Match that editor default for API callers.
             effort = 'high';

@@ -7,6 +7,7 @@ export function kiroModelCapabilityScope(config = {}) {
     return createHash('sha256').update(JSON.stringify([
         kiroBudgetKeyForConfig(config), path.resolve(kiroCredentialFileForConfig(config)),
         config.KIRO_MODELS_URL || null, config.KIRO_BASE_URL || null,
+        config.KIRO_CONTROL_PLANE_URL || null, config.KIRO_REQUEST_API || null,
         config.KIRO_API_KEY_BASE_URL || null, config.KIRO_API_KEY_RUNTIME_ENABLED === true,
         config.NODE_PROXY_URL || null, config.PROXY_URL || null, config.KIRO_SIDECAR_PROXY_URL || null,
         config.TLS_SIDECAR_PROXY_URL || null, config.USE_SYSTEM_PROXY_KIRO === true

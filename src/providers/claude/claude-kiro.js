@@ -108,7 +108,7 @@ const KIRO_CONSTANTS = {
     TARGET_LIST_AVAILABLE_MODELS: 'KiroControlPlaneBearerService.ListAvailableModels',
     AUTH_METHOD_SOCIAL: 'social',
     CHAT_TRIGGER_TYPE_MANUAL: 'MANUAL',
-    ORIGIN_AI_EDITOR: 'KIRO_CLI',
+    ORIGIN_AI_EDITOR: 'AI_EDITOR',
     ORIGIN_KIRO_CLI: 'KIRO_CLI',
     TOTAL_CONTEXT_TOKENS: 200000, // Claude Sonnet 4.5 actual context is 200K
 };
@@ -918,7 +918,7 @@ export class KiroApiService {
                 Authorization: headers.Authorization, tokentype: headers.tokentype,
                 'x-amzn-kiro-profile-arn': headers['x-amzn-kiro-profile-arn'],
                 Accept: 'application/json', 'user-agent': 'AIClient2API',
-                'Content-Type': null, 'x-amz-target': null, 'x-amz-user-agent': null,
+                'Content-Type': null, 'x-amz-target': null, 'x-amz-user-agent': null, 'x-amzn-codewhisperer-optout': null,
                 'amz-sdk-invocation-id': null, 'amz-sdk-request': null
             }
         };
@@ -1545,8 +1545,9 @@ async saveCredentialsToFile(filePath, newData) {
         return getContentTextUtil(message);
     }
 
-    _convertUserContent(content, distanceFromEnd = 0) {
+    _convertUserContent(content, distanceFromEnd = 0, createResponse = false) {
         return convertKiroUserContent(content, {
+            createResponse,
             keepImages: distanceFromEnd <= getKiroHistoryImageMessageWindow(this.config)
         });
     }
@@ -1659,6 +1660,7 @@ async saveCredentialsToFile(filePath, newData) {
         const session = requestOptions.kiroSession || createKiroSessionContext({ ...generationParams, messages, system: inSystemPrompt });
         const conversationId = session?.conversationId || uuidv4();
         const createResponse = requestOptions.kiroCreateResponse === true;
+        const origin = createResponse ? KIRO_CONSTANTS.ORIGIN_AI_EDITOR : KIRO_CONSTANTS.ORIGIN_KIRO_CLI;
         const cacheSources = kiroCacheMode(this.config) === 'off' ? null : [];
         const rememberCacheSource = (wire, content, withSystem = false) => cacheSources?.push({
             wire, content, system: withSystem ? inSystemPrompt : undefined,
@@ -1834,7 +1836,7 @@ async saveCredentialsToFile(filePath, newData) {
             if (processedMessages[0].role === 'user' && processedMessages.length === 1) {
                 prependSystemToCurrentMessage = true;
             } else if (processedMessages[0].role === 'user') {
-                const firstUserPayload = this._convertUserContent(processedMessages[0].content, processedMessages.length - 1);
+                const firstUserPayload = this._convertUserContent(processedMessages[0].content, processedMessages.length - 1, createResponse);
                 // history[0] has no preceding assistantResponseMessage, so any tool result here is
                 // orphaned (no matching toolUses) and Kiro rejects that shape. Inline it as text
                 // instead of dropping it, matching the trimming fallback in kiro-request-guards.
@@ -1851,7 +1853,7 @@ async saveCredentialsToFile(filePath, newData) {
                             : (firstUserText || (createResponse ? '' : (firstUserPayload.images.length ? 'Image provided.'
                                 : firstUserPayload.documents.length ? 'Document provided.' : 'Continue'))),
                         modelId: codewhispererModel,
-                        origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR,
+                        origin,
                     }
                 };
                 if (firstUserPayload.images.length > 0) {
@@ -1869,7 +1871,7 @@ async saveCredentialsToFile(filePath, newData) {
                     userInputMessage: {
                         content: systemPrompt || '(empty placeholder)',
                         modelId: codewhispererModel,
-                        origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR,
+                        origin,
                     }
                 };
                 history.push(systemEntry);
@@ -1884,12 +1886,12 @@ async saveCredentialsToFile(filePath, newData) {
             const distanceFromEnd = (processedMessages.length - 1) - i;
             
             if (message.role === 'user') {
-                const payload = this._convertUserContent(message.content, distanceFromEnd);
+                const payload = this._convertUserContent(message.content, distanceFromEnd, createResponse);
                 const { text, toolResults } = reconcileKiroToolResults(payload.text, payload.toolResults, history.at(-1));
                 const userInputMessage = {
                     content: text,
                     modelId: codewhispererModel,
-                    origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR
+                    origin
                 };
                 if (payload.images.length > 0) userInputMessage.images = payload.images;
                 if (payload.documents.length > 0) userInputMessage.documents = payload.documents;
@@ -1898,9 +1900,9 @@ async saveCredentialsToFile(filePath, newData) {
                     logger.info(`[Kiro] History images: ${payload.images.length} kept, ${payload.omittedImageCount} omitted, ${payload.unsupportedImageCount} unsupported (distance from end: ${distanceFromEnd})`);
                 }
 
-                // 兜底处理空 content（正常情况下空轮次已在合并前被过滤掉）：
-                // 有工具结果/图片时 Kiro 仍要求 content 非空，填入最小必要说明；否则整条跳过，不污染上下文。
-                if (!userInputMessage.content || userInputMessage.content.trim() === '') {
+                // 旧协议要求非空文本，CreateResponse 可以只发送附件或工具结果。
+                const hasNonText = toolResults.length || payload.images.length || payload.documents.length;
+                if (!userInputMessage.content.trim() && !(createResponse && hasNonText)) {
                     if (toolResults.length > 0) {
                         userInputMessage.content = 'Tool results provided.';
                     } else if (userInputMessage.images && userInputMessage.images.length > 0) {
@@ -2013,7 +2015,7 @@ async saveCredentialsToFile(filePath, newData) {
                 }
             }
             
-            const payload = this._convertUserContent(currentMessage.content);
+            const payload = this._convertUserContent(currentMessage.content, 0, createResponse);
             currentContent = payload.text;
             currentToolResults = payload.toolResults;
             currentImages = payload.images;
@@ -2069,7 +2071,7 @@ async saveCredentialsToFile(filePath, newData) {
         const userInputMessage = {
             content: currentContent,
             modelId: codewhispererModel,
-            origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR
+            origin
         };
 
         // 只有当 images 非空时才添加
@@ -4332,23 +4334,28 @@ async saveCredentialsToFile(filePath, newData) {
         signal?.throwIfAborted();
         if (!this.isInitialized) await waitForKiroOperation(this.initialize(), signal);
         await waitForKiroOperation(this._prepareAccessTokenForRequest('listModels', options), signal);
-        const apiKey = this.accessToken?.startsWith('ksk_') || this.apiKey && this.accessToken === this.apiKey;
-        // CLI model-list contracts differ. Require a verified configured endpoint.
-        if (apiKey && !this.config.KIRO_MODELS_URL) return fallback;
+        // KIRO_MODELS_URL is an existing REST override. Only the built-in
+        // management endpoint (or its control-plane override) uses AWS JSON RPC.
+        const restUrl = this.config.KIRO_MODELS_URL;
+        if (this._isApiKeyAuth() && !restUrl) return fallback;
+        const region = this.region || 'us-east-1';
+        const origin = (restUrl || this._usesCreateResponse()) ? KIRO_CONSTANTS.ORIGIN_AI_EDITOR : KIRO_CONSTANTS.ORIGIN_KIRO_CLI;
+        const { accessToken, profileArn } = this;
+        const tokenType = resolveKiroTokenTypeHeader(this);
         let url;
         try {
-            url = new URL(this.config.KIRO_MODELS_URL || '/ListAvailableModels', this.codewhispererBaseUrl || this.baseUrl);
-            if (!['http:', 'https:'].includes(url.protocol)) return fallback;
+            if (!/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(region)) return fallback;
+            url = restUrl ? new URL(restUrl, this.codewhispererBaseUrl || this.baseUrl)
+                : new URL(this.controlPlaneUrl || (this.config.KIRO_CONTROL_PLANE_URL
+                    || KIRO_CONSTANTS.CONTROL_PLANE_BASE_URL).replace('{{region}}', region));
+            if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return fallback;
         } catch {
             logger.warn('[Kiro Models] Invalid discovery URL; retaining configured model list');
             return fallback;
         }
-        url.searchParams.set('origin', 'AI_EDITOR');
-        url.searchParams.set('maxResults', '50');
-        if (this.profileArn) url.searchParams.set('profileArn', this.profileArn);
-        const accessToken = this.accessToken;
+        const params = { origin, maxResults: 50, ...(profileArn && { profileArn }) };
         const key = crypto.createHash('sha256').update(JSON.stringify([
-            this.uuid, accessToken, this.region, this.profileArn, url.href,
+            this.uuid, accessToken, tokenType, region, params, url.href, !!restUrl, capabilityScope,
             resolveProxyUrlForProvider(this.config, this.config.MODEL_PROVIDER || MODEL_PROVIDER.KIRO_API, { forSidecar: true })
         ])).digest('hex');
         this._modelCache ||= new KiroModelCache();
@@ -4362,14 +4369,28 @@ async saveCredentialsToFile(filePath, newData) {
             try {
                 let nextToken;
                 for (let page = 0; page < 20; page++) {
+                    const data = { ...params, ...(nextToken && { nextToken }) };
                     const pageUrl = new URL(url);
-                    if (nextToken) pageUrl.searchParams.set('nextToken', nextToken);
-                    const request = { method: 'get', url: pageUrl.href, signal: controller.signal, timeout: 10000,
-                        maxContentLength: 1024 * 1024, headers: { Authorization: `Bearer ${accessToken}`, TokenType: apiKey ? 'API_KEY' : undefined } };
+                    if (restUrl) {
+                        for (const [field, value] of Object.entries(data)) pageUrl.searchParams.set(field, value);
+                    }
+                    const request = {
+                        method: restUrl ? 'get' : 'post', url: pageUrl.href, ...(!restUrl && { data }),
+                        signal: controller.signal, timeout: 10000, maxRedirects: 0, maxContentLength: 1024 * 1024,
+                        headers: {
+                            Authorization: `Bearer ${accessToken}`, tokentype: tokenType,
+                            Accept: restUrl ? KIRO_CONSTANTS.ACCEPT_JSON : KIRO_CONSTANTS.ACCEPT_ANY,
+                            'Content-Type': restUrl ? null : KIRO_CONSTANTS.CONTENT_TYPE_AMZ_JSON,
+                            'x-amz-target': restUrl ? null : KIRO_CONSTANTS.TARGET_LIST_AVAILABLE_MODELS,
+                            // Clear generation-only defaults from the shared Axios instance.
+                            'user-agent': 'AIClient2API', 'x-amz-user-agent': null, 'x-amzn-codewhisperer-optout': null,
+                            'amz-sdk-invocation-id': null, 'amz-sdk-request': null
+                        }
+                    };
                     this._applySidecar(request);
                     const response = await this.axiosInstance.request(request);
                     for (const model of response.data?.models || []) {
-                        const name = model.modelId || model.id || model.name;
+                        const name = model?.modelId || model?.id || model?.name;
                         if (typeof name === 'string' && name) {
                             const entry = { name, modelId: name, ...parseKiroModelCapabilities(model) };
                             for (const field of ['modelName', 'description']) {
@@ -4387,7 +4408,7 @@ async saveCredentialsToFile(filePath, newData) {
                     }
                     nextToken = response.data?.nextToken;
                     if (!nextToken) break;
-                    if (seenTokens.has(nextToken) || page === 19) throw new Error('Invalid model-list pagination');
+                    if (typeof nextToken !== 'string' || seenTokens.has(nextToken) || page === 19) throw new Error('Invalid model-list pagination');
                     seenTokens.add(nextToken);
                 }
                 if (!models.length) throw new Error('Empty upstream model list');

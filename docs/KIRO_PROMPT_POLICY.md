@@ -11,7 +11,7 @@
 - `KIRO_TOOL_ARG_SOFT_LIMIT_BYTES=16384`：UTF-8 字节参考目标，不是真实上游硬限制。保持小操作单次调用，不牺牲原子性，不改变工具文档的执行语义。
 - `KIRO_THINKING_PROMPT_MODE=auto`：只有原生思考（模型常开，或显式 `thinking.type`）才替代兼容 XML；仅有 effort 字段不是思考已启用的证据。按 Kiro List-Available-Models 的模型 schema：opus-5、sonnet-5、opus-4.8/4.7/4.6、sonnet-4.6 允许 `thinking.type` 为 `adaptive`/`disabled`，客户端 `enabled`/`adaptive` 映射为 `adaptive`，`disabled` 原样发送，此时不注入 XML；opus-5.5、sonnet-5.5 只允许常开模式，不发送开关字段（与 Kiro IDE 一致），也不注入 XML；其余 Claude 模型仍走 XML，不向其他模型添加 Claude XML。2026-11-04 直连旧端点 `q.us-east-1.amazonaws.com` 实测：opus-5.5、sonnet-5.5、opus-5 不带 thinking 字段和 XML 时仍返回原生 `reasoningContentEvent`；sonnet-4.6 `adaptive` 在较难问题上返回原生思考，`disabled` 不返回思考；`disabled` 搭配 xhigh/max 正常返回，因此不像 Kiro IDE 那样把强度降为 high。客户端 `enabled` 的 `budget_tokens` 在原生路径上没有对应字段，只保留 effort。自适应兼容路径保留既有 XML 格式，并与结构化 effort 使用统一解析后的强度来源；XML 的旧兼容集合仍为 low/medium/high，更高档位保留在支持它们的结构化字段中，不凭空扩展 XML 协议。`legacy` 强制保留兼容 XML，`off` 仅关闭网关 XML；都不删除客户端已有指令或结构化 effort 和原生 thinking 字段。不保证 XML 数字是上游真实思考额度。
 - Claude 强度来源优先级：`reasoning_effort` > `output_config.effort` > 活跃 `thinking.effort` > 既有模型默认值。空白字符串视为未设置；模型不支持的已知档位降到最近的较低支持档位（如 sonnet-4.6 的 xhigh 降为 high），未知值回退到 medium，不擅自选择下一来源。`thinking.type=disabled` 或没有启用思考时，嵌套的 `thinking.effort` 不会隐式启用控制。仅 XML 的旧模型也使用相同来源优先级。GPT 保留原有命名空间和禁用逻辑。
-- Responses 请求发往 Kiro 时，原始 `reasoning.effort` 保留为内部 `reasoning_effort`，由模型映射规则决定最终档位；同时保留旧模型 XML 路径所需的 `budget_tokens`。`none` 只转换为禁用思考，不额外生成 effort 字段。普通 Claude 接口仍使用原有预算转换。
+- Responses 的 `reasoning.effort` 与 Chat Completions 的 `reasoning_effort` 都由 Kiro 适配层按模型处理。`none` 表示关闭推理。支持原生开关的模型发送禁用标记，Grok 的静态映射发送 `reasoning.effort=none`。有动态能力定义时只发送模型声明的档位。普通 Claude 接口仍使用原有预算转换。
 - `KIRO_TRUNCATION_RECOVERY=true`：仅在正常结束的纯正文响应被网关实际观察到 `max_tokens` 后记录摘要；只有匹配同一模型、客户端 system、工具定义、完整历史和可用用户/会话标识的下一条用户消息得到恢复说明。不增加假的助手确认、不制造 tool_result、不自动继续生成。
 
 对于以 assistant 开头的恢复历史，只在上游协议需要时补最小的用户占位消息，不恢复旧身份前缀。历史和当前消息里的工具结果都对照前一个序列化助手轮次；孤立结果以带状态的文本保留，图片及其关联说明不丢失，有真实配对的结果仍作为 `toolResults` 发送。
@@ -31,6 +31,25 @@
 Kiro 适配层的逻辑 system 会按现有协议组织进用户输入/历史，多块文本之间插入段落分隔符，保留各块原文和顺序；添加 XML 或 Gateway 标签不代表取得真正的服务端 system 优先级。Kiro IDE 的 `/v1/responses` 顶层 `instructions` 属于不同接口，当前适配层不把它混入 `GenerateAssistantResponse`。仅对网关添加的完整文档/文案做精确去重，重试不会在输入对象里积累副本。超长工具名仍通过已有映射恢复到客户端名称，文档用相同的上游别名引用。
 
 外部提示词文件是独立入口。`SYSTEM_PROMPT_MODE=append` 保留客户端 system；`overwrite` 仍是明确的全局覆盖配置，本策略不偷偷改变已部署的私有配置文件。示例文件采用 `append`，与服务默认值一致。
+
+## 通过 Kiro OAuth 使用 Grok 4.7
+
+选择 `claude-kiro-oauth` 渠道，使用 `grok-4.7` 作为模型名。默认的 `KIRO_REQUEST_API=create-response` 将对话发往 `https://runtime.{region}.kiro.dev/v1/responses`，不为 Grok 添加 Claude 思考标签。账号的系统字段开关已确认开启时，客户端指令进入 `instructions`。开关尚未返回或已关闭时，指令作为第一轮输入保留，生成请求无需等待开关查询。
+
+使用 Responses 接口的最小请求示例
+
+```json
+{
+  "model": "grok-4.7",
+  "instructions": "用中文回答。",
+  "input": "简述流式接口的工作方式。",
+  "reasoning": { "effort": "high" }
+}
+```
+
+`KIRO_DYNAMIC_MODELS=true` 可按账号读取模型能力。模型未声明请求的档位时，网关会尝试较低的可用档位。未指定推理选项时不主动添加推理参数。模型列表和文件支持情况最终由上游账号决定。
+
+CreateResponse 可转换 PDF、CSV、DOC、DOCX、XLS、XLSX、HTML、TXT 和 Markdown。旧协议只转换 PDF、CSV、DOC、XLS、TXT 和 Markdown。Responses 使用 `input_file.file_data`，Chat Completions 使用 `file.file_data`，两者都支持 Base64 数据 URL 或带文件扩展名的纯 Base64。网关不会下载远程文件。附件与历史消息共用 `KIRO_MAX_PAYLOAD_BYTES` 预算。
 
 ## 上游参考与适用边界
 

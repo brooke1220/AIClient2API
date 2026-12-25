@@ -101,6 +101,7 @@ describe('Kiro Claude effort mapping preserves every supported request source', 
     });
     test('Grok 4.7 disabled thinking uses Kiro reasoning none', () => {
         expect(fields({ type: 'disabled' }, null, null, 'grok-4.7')).toEqual({ reasoning: { effort: 'none' } });
+        expect(fields(null, null, 'none', 'grok-4.7')).toEqual({ reasoning: { effort: 'none' } });
     });
 });
 
@@ -132,10 +133,27 @@ describe('discovered Kiro model request schemas', () => {
         expect(dynamicFields({ type: 'disabled', effort: 'high' })).toEqual({ thinking: { type: 'disabled' } });
     });
 
-    test('caps an explicit high effort while thinking is disabled', () => {
-        expect(dynamicFields({ type: 'disabled' }, { effort: 'max' })).toEqual({
-            output_config: { effort: 'high' }, thinking: { type: 'disabled' }
-        });
+    test('only caps max for a disabled native toggle on CreateResponse, independent of enum order', () => {
+        const info = { ...modelInfo, effortLevels: ['max', 'high', 'low', 'medium'] };
+        const build = createResponse => buildKiroAdditionalModelRequestFields('new-model', { type: 'disabled' },
+            { effort: 'max' }, null, { modelInfo: info, createResponse });
+        expect(build(true)).toEqual({ reasoning: { effort: 'high' }, thinking: { type: 'disabled' } });
+        expect(build(false)).toEqual({ output_config: { effort: 'max' }, thinking: { type: 'disabled' } });
+    });
+
+    test('Grok respects disabled thinking and never falls back to a missing level', () => {
+        const build = (effortLevels, thinking, effort) => buildKiroAdditionalModelRequestFields('grok-4.7', thinking,
+            null, effort, { createResponse: true, modelInfo: { effortSchemaPath: 'reasoning', effortLevels } });
+        expect(build(['high', 'low', 'none'], { type: 'disabled' }, 'high')).toEqual({ reasoning: { effort: 'none' } });
+        expect(build(['high', 'low'], { type: 'disabled' })).toBeUndefined();
+        expect(build(['high', 'low'], null, 'none')).toBeUndefined();
+        expect(build(['high', 'low'], null, 'max')).toEqual({ reasoning: { effort: 'high' } });
+        expect(build(['high', 'low', 'max'], { type: 'adaptive' })).toEqual({ reasoning: { effort: 'high' } });
+    });
+
+    test('a toggle-only schema works independently of effort', () => {
+        expect(buildKiroAdditionalModelRequestFields('new-model', { type: 'enabled' }, null, 'max',
+            { modelInfo: { thinkingToggleable: true } })).toEqual({ thinking: { type: 'adaptive' } });
     });
 
     test('uses the Responses reasoning schema path for CreateResponse requests', () => {

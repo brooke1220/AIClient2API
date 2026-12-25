@@ -84,6 +84,16 @@ describe.each([false, true])('Responses effort through protocol dispatch and Kir
 });
 
 describe('Responses effort conversion boundaries', () => {
+    test.each(['enabled', 'adaptive'])('Chat Completions preserves Kiro %s thinking effort', type => {
+        const body = {
+            model: 'grok-4.7', messages: [{ role: 'user', content: 'hello' }],
+            extra_body: { anthropic: { thinking: { type, effort: ' XHIGH ' } } }
+        };
+        const converted = provider => convertData(body, 'request', 'openai-custom', provider);
+        expect(converted('claude-kiro-oauth').thinking).toEqual({ type, effort: 'xhigh' });
+        expect(converted('claude-custom').thinking).toEqual(type === 'enabled' ? { type } : { type, effort: 'high' });
+    });
+
     test('a discovered model schema controls the outgoing effort fields', async () => {
         const payload = await sendWithDiscoveredSchema(request('unlisted-model', 'high'));
         expect(payload.additionalModelRequestFields).toEqual({

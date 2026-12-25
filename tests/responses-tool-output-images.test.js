@@ -113,11 +113,21 @@ describe('Responses tool output through protocol dispatch', () => {
         { type: 'input_image', file_id: 'file_screenshot' },
         { type: 'input_image', image_url: `data:image/png,${DATA}` },
         { type: 'input_image' },
-        { type: 'input_file', filename: 'capture.pdf', file_data: `data:application/pdf;base64,${DATA}` }
+        { type: 'input_file', file_id: 'file_document' },
+        { type: 'input_file', file_url: 'https://example.invalid/capture.pdf' }
     ])('acknowledges unsupported output %p without binary text', output => {
         const content = convert(request([output])).messages[2].content[0].content;
         expect(content).toEqual([expect.objectContaining({ type: 'text', text: expect.stringContaining('not forwarded') })]);
         expect(JSON.stringify(content)).not.toContain(DATA);
+    });
+
+    test('moves inline tool files onto the enclosing Kiro user message and preserves the call association', async () => {
+        const body = request([{ type: 'input_file', filename: 'notes.txt', file_data: 'data:text/plain;base64,SGVsbG8=' }]);
+        const user = resultUser(await build(freezeDeep(body)));
+        expect(user.documents).toEqual([{ format: 'txt', name: 'notes', source: { bytes: 'SGVsbG8=' } }]);
+        expect(user.userInputMessageContext.toolResults[0].content[0].text).toContain('document(s) 1');
+        const other = convertData(body, 'request', 'openaiResponses-custom', 'claude-custom');
+        expect(other.messages[2].content[0].content[0].text).toContain('not forwarded');
     });
 
     test('does not dump unknown binary blocks from a multimodal output into text', () => {
