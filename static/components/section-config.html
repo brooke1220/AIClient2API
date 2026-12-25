@@ -301,6 +301,17 @@
                 <div class="config-row">
                     <div class="form-group">
                         <div class="kiro-setting-label">
+                            <label id="kiroRequestApiLabel" for="kiroRequestApi" data-i18n="config.log.kiroRequestApi">Kiro 请求协议</label>
+                            <button type="button" data-kiro-reset="kiroRequestApi" aria-describedby="kiroRequestApiLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
+                        </div>
+                        <select id="kiroRequestApi" class="form-control" aria-describedby="kiroRequestApiNote">
+                            <option value="create-response" selected data-i18n="config.log.kiroRequestApi.createResponse">CreateResponse（默认）</option>
+                            <option value="generate-assistant-response" data-i18n="config.log.kiroRequestApi.generateAssistantResponse">GenerateAssistantResponse（旧协议）</option>
+                        </select>
+                        <small id="kiroRequestApiNote" class="form-text" data-i18n="config.log.kiroRequestApiNote">此设置适用于 Kiro OAuth。Kiro API Key 使用旧协议。</small>
+                    </div>
+                    <div class="form-group">
+                        <div class="kiro-setting-label">
                             <label id="kiroToolStreamModeLabel" for="kiroToolStreamMode" data-i18n="config.kiroSettings.toolStreamMode">工具流式模式</label>
                             <button type="button" data-kiro-reset="kiroToolStreamMode" aria-describedby="kiroToolStreamModeLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
                         </div>
@@ -309,14 +320,6 @@
                             <option value="incremental" data-i18n="config.kiroSettings.incremental">增量输出</option>
                         </select>
                         <small id="kiroToolStreamModeNote" class="form-text" data-i18n="config.kiroSettings.toolStreamModeNote">默认在参数校验完成后发送。增量模式可提前显示参数，客户端须等工具调用完整结束后再执行。</small>
-                    </div>
-                    <div class="form-group">
-                        <div class="kiro-setting-label">
-                            <label id="kiroSidecarConnectMaxRetriesLabel" for="kiroSidecarConnectMaxRetries" data-i18n="config.kiroSettings.connectRetries">Sidecar 连接超时重试次数</label>
-                            <button type="button" data-kiro-reset="kiroSidecarConnectMaxRetries" aria-describedby="kiroSidecarConnectMaxRetriesLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
-                        </div>
-                        <input type="number" id="kiroSidecarConnectMaxRetries" class="form-control" min="0" max="9007199254740991" step="1" value="1" required aria-describedby="kiroSidecarConnectMaxRetriesNote">
-                        <small id="kiroSidecarConnectMaxRetriesNote" class="form-text" data-i18n="config.kiroSettings.connectRetriesNote">默认额外重试 1 次，填 0 不重试。实际次数还受「请求最大重试次数」限制。</small>
                     </div>
                 </div>
                 <div class="config-row">
@@ -337,16 +340,26 @@
                         <small id="kiroStreamIdleTimeoutNote" class="form-text" data-i18n="config.kiroSettings.streamIdleTimeoutNote">收到首个有效事件后，等待上游下一段数据。默认 120 秒，填 0 关闭此超时。</small>
                     </div>
                 </div>
-                <div class="form-group">
-                    <div class="kiro-setting-label">
-                        <label id="kiroRequestTraceLabel" for="kiroRequestTrace" data-i18n="config.log.kiroRequestTrace">Kiro 请求追踪</label>
-                        <label class="toggle-switch">
-                            <input type="checkbox" id="kiroRequestTrace" role="switch" aria-labelledby="kiroRequestTraceLabel" aria-describedby="kiroRequestTraceNote">
-                            <span class="toggle-slider"></span>
-                        </label>
-                        <button type="button" data-kiro-reset="kiroRequestTrace" aria-describedby="kiroRequestTraceLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
+                <div class="config-row">
+                    <div class="form-group">
+                        <div class="kiro-setting-label">
+                            <label id="kiroSidecarConnectMaxRetriesLabel" for="kiroSidecarConnectMaxRetries" data-i18n="config.kiroSettings.connectRetries">Sidecar 连接超时重试次数</label>
+                            <button type="button" data-kiro-reset="kiroSidecarConnectMaxRetries" aria-describedby="kiroSidecarConnectMaxRetriesLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
+                        </div>
+                        <input type="number" id="kiroSidecarConnectMaxRetries" class="form-control" min="0" max="9007199254740991" step="1" value="1" required aria-describedby="kiroSidecarConnectMaxRetriesNote">
+                        <small id="kiroSidecarConnectMaxRetriesNote" class="form-text" data-i18n="config.kiroSettings.connectRetriesNote">默认额外重试 1 次，填 0 不重试。实际次数还受「请求最大重试次数」限制。</small>
                     </div>
-                    <small id="kiroRequestTraceNote" class="form-text" data-i18n="config.log.kiroRequestTraceNote">默认关闭。开启后可在 info 或 debug 日志中查看 [Kiro Trace]，排查请求耗时和上游拒绝。追踪不记录提示词、凭证或工具正文。</small>
+                    <div class="form-group">
+                        <div class="kiro-setting-label">
+                            <label id="kiroRequestTraceLabel" for="kiroRequestTrace" data-i18n="config.log.kiroRequestTrace">Kiro 请求追踪</label>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="kiroRequestTrace" role="switch" aria-labelledby="kiroRequestTraceLabel" aria-describedby="kiroRequestTraceNote">
+                                <span class="toggle-slider"></span>
+                            </label>
+                            <button type="button" data-kiro-reset="kiroRequestTrace" aria-describedby="kiroRequestTraceLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
+                        </div>
+                        <small id="kiroRequestTraceNote" class="form-text" data-i18n="config.log.kiroRequestTraceNote">默认关闭。开启后可在 info 或 debug 日志中查看 [Kiro Trace]，排查请求耗时和上游拒绝。追踪不记录提示词、凭证或工具正文。</small>
+                    </div>
                 </div>
                 <small class="form-text" data-i18n="config.kiroSettings.scopeNote">保存后自动重载并生效；节点单独设置的同名配置优先。</small>
             </div>
@@ -595,14 +608,6 @@
                             <span class="toggle-slider"></span>
                         </label>
                     </div>
-                </div>
-                <div class="form-group">
-                    <label for="kiroRequestApi" data-i18n="config.log.kiroRequestApi">Kiro 请求协议</label>
-                    <select id="kiroRequestApi" class="form-control" aria-describedby="kiroRequestApiNote">
-                        <option value="create-response" data-i18n="config.log.kiroRequestApi.createResponse">CreateResponse（默认）</option>
-                        <option value="generate-assistant-response" data-i18n="config.log.kiroRequestApi.generateAssistantResponse">GenerateAssistantResponse（旧协议）</option>
-                    </select>
-                    <small id="kiroRequestApiNote" class="form-text" data-i18n="config.log.kiroRequestApiNote">此设置适用于 Kiro OAuth。Kiro API Key 使用旧协议。</small>
                 </div>
                 <hr>
                 <div class="form-row">

@@ -28,7 +28,7 @@ describe('Kiro management form', () => {
         elements = new Map([
             ['modelProvider', { querySelectorAll: () => [provider], appendChild: jest.fn() }],
             ['kiroDynamicModels', { checked: false }],
-            ['kiroRequestApi', { value: 'create-response' }],
+            ['kiroRequestApi', { tagName: 'SELECT', value: 'create-response', querySelector: () => ({ value: 'create-response' }), focus: jest.fn() }],
             ['kiroRequestTrace', { type: 'checkbox', checked: false, defaultChecked: false, focus: jest.fn() }],
             ['kiroToolStreamMode', { tagName: 'SELECT', value: 'validated', querySelector: () => ({ value: 'validated' }), focus: jest.fn() }],
             ['kiroSidecarConnectMaxRetries', { value: '1', defaultValue: '1', focus: jest.fn() }],
@@ -142,12 +142,12 @@ describe('Kiro management form', () => {
     });
 
     test('each streaming reset changes only its own field and waits for Save', async () => {
-        const ids = ['kiroToolStreamMode', 'kiroSidecarConnectMaxRetries', 'kiroFirstEventTimeoutSeconds',
-            'kiroStreamIdleTimeoutSeconds', 'kiroRequestTrace'];
+        const ids = ['kiroRequestApi', 'kiroToolStreamMode', 'kiroFirstEventTimeoutSeconds',
+            'kiroStreamIdleTimeoutSeconds', 'kiroSidecarConnectMaxRetries', 'kiroRequestTrace'];
         const buttons = ids.map(kiroReset => ({ dataset: { kiroReset } }));
         document.querySelectorAll = selector => selector === '[data-kiro-reset]' ? buttons : [];
         apiClient.get.mockResolvedValue({
-            KIRO_TOOL_STREAM_MODE: 'incremental', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 3,
+            KIRO_REQUEST_API: 'generate-assistant-response', KIRO_TOOL_STREAM_MODE: 'incremental', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 3,
             KIRO_FIRST_EVENT_TIMEOUT_MS: 0, KIRO_STREAM_IDLE_TIMEOUT_MS: 45000, KIRO_REQUEST_TRACE: true
         });
         await loadConfiguration();
@@ -155,13 +155,13 @@ describe('Kiro management form', () => {
             const reset = bindOnce.mock.calls.find(([element]) => element === button)[2];
             reset();
             expect(elements.get(ids[index]).focus).toHaveBeenCalled();
-            if (index === 0) expect(Number(elements.get(ids[1]).value)).toBe(3);
-            if (index < 4) expect(elements.get('kiroRequestTrace').checked).toBe(true);
+            if (index === 0) expect(elements.get('kiroToolStreamMode').value).toBe('incremental');
+            if (index < ids.length - 1) expect(elements.get('kiroRequestTrace').checked).toBe(true);
         }
         expect(apiClient.post).not.toHaveBeenCalled();
         await saveConfiguration();
         expect(apiClient.post).toHaveBeenCalledWith('/config', expect.objectContaining({
-            KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1,
+            KIRO_REQUEST_API: 'create-response', KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1,
             KIRO_FIRST_EVENT_TIMEOUT_MS: 30000, KIRO_STREAM_IDLE_TIMEOUT_MS: 120000, KIRO_REQUEST_TRACE: false
         }));
     });
