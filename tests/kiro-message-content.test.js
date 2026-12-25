@@ -52,14 +52,20 @@ describe('shared Kiro user-content conversion', () => {
     });
     test.each([
         ['application/pdf', 'pdf'], ['text/csv', 'csv'], ['application/msword', 'doc'],
-        ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
         ['application/vnd.ms-excel', 'xls'],
-        ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx'],
-        ['text/html', 'html'], ['text/plain', 'txt'], ['text/markdown', 'md']
+        ['text/plain', 'txt'], ['text/markdown', 'md']
     ])('%s normalizes to a Kiro %s document', (mime, format) => {
         const converted = convertKiroUserContent([document(FILE_DATA, mime, `folder/notes.${format}`)]);
         expect(converted.documents).toEqual([{ name: 'notes', format, source: { bytes: FILE_DATA } }]);
         expect(converted.text).toBe('');
+    });
+    test.each([
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'text/html'
+    ])('does not forward a format outside Kiro DocumentBlock support: %s', mime => {
+        const converted = convertKiroUserContent([document(FILE_DATA, mime)]);
+        expect(converted.documents).toEqual([]);
+        expect(converted.text).toContain('not forwarded');
     });
     test.each([
         document('', 'text/plain'),

@@ -6,10 +6,7 @@ import { isKiroReasoningExtraction } from './kiro-response-metadata.js';
 const MISSING_ASSISTANT_TURN = '(No assistant response was recorded for the preceding turn. This placeholder was inserted automatically to preserve message alternation — it is not a reply the assistant produced.)';
 const DOCUMENT_MIME_TYPES = {
     pdf: 'application/pdf', csv: 'text/csv', doc: 'application/msword',
-    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    xls: 'application/vnd.ms-excel',
-    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    html: 'text/html', txt: 'text/plain', md: 'text/markdown'
+    xls: 'application/vnd.ms-excel', txt: 'text/plain', md: 'text/markdown'
 };
 
 export function buildKiroCreateResponseBody(request, placeholderToolName, cacheSourceInfo) {

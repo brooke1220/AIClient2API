@@ -16,10 +16,8 @@ const IMAGE_FORMATS = new Map([
 
 const DOCUMENT_FORMATS = new Map([
     ['application/pdf', 'pdf'], ['text/csv', 'csv'], ['application/msword', 'doc'],
-    ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
     ['application/vnd.ms-excel', 'xls'],
-    ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx'],
-    ['text/html', 'html'], ['text/plain', 'txt'], ['text/markdown', 'md']
+    ['text/plain', 'txt'], ['text/markdown', 'md']
 ]);
 
 function convertImage(block) {
