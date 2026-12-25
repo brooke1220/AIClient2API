@@ -674,10 +674,10 @@ function createKiroEmptyResponseError() {
     return createEmptyUpstreamResponseError('Kiro');
 }
 
-function kiroRetryBudget(value) {
-    if ((typeof value !== 'number' && typeof value !== 'string') || (typeof value === 'string' && value.trim() === '')) return 3;
+function kiroRetryBudget(value, fallback = 3) {
+    if ((typeof value !== 'number' && typeof value !== 'string') || (typeof value === 'string' && value.trim() === '')) return fallback;
     const number = Number(value);
-    return Number.isSafeInteger(number) && number >= 0 ? number : 3;
+    return Number.isSafeInteger(number) && number >= 0 ? number : fallback;
 }
 
 const KIRO_CREDENTIAL_FIELDS = ['accessToken', 'refreshToken', 'clientId', 'clientSecret', 'clientIdHash',
@@ -3128,13 +3128,29 @@ async saveCredentialsToFile(filePath, newData) {
                 error.skipErrorCount = true;
                 error.shouldSwitchCredential = false;
                 error.isRetryableUpstreamResponseFailure = false;
-                if (error.retryable && retryCount < maxRetries && !hasYieldedContent) {
+                // A connect timeout already consumed a full dial deadline. Limit those
+                // replays separately while keeping the shared network retry ceiling.
+                const connectTimeout = error.code === 'CONNECT_TIMEOUT';
+                const connectRetries = options._kiroConnectRetries ?? 0;
+                const connectLimit = kiroRetryBudget(this.config.KIRO_SIDECAR_CONNECT_MAX_RETRIES, 1);
+                const retry = error.retryable && !hasYieldedContent && retryCount < maxRetries
+                    && (!connectTimeout || connectRetries < connectLimit);
+                const delay = retry ? baseDelay * Math.pow(2, retryCount) : 0;
+                const now = performance.now();
+                const detail = `[Kiro Stream] sidecar code=${error.code} status=${error.response?.status ?? error.status ?? 'none'}`
+                    + ` transport=${options._transportContext?.tlsSidecar ? 'rust+go' : 'rust'} proxy=${error.kiroProxyType ?? 'unknown'}`
+                    + ` attempt=${retryCount + 1} attemptMs=${Math.round(now - attemptStartedAt)} elapsedMs=${Math.round(now - requestStartedAt)}`;
+                if (retry) {
+                    logger.warn(`${detail} retryInMs=${delay}`);
+                    if (connectTimeout) options._kiroConnectRetries = connectRetries + 1;
                     trace?.finish(error);
                     transport.abort();
-                    await sleep(baseDelay * Math.pow(2, retryCount), undefined, { signal });
+                    await sleep(delay, undefined, { signal });
                     yield* this.streamApiReal(method, model, body, isRetry, retryCount + 1, options);
                     return;
                 }
+                logger.error(`${detail} retry=false`);
+                error.kiroStreamFailureLogged = true;
                 throw error;
             }
 
@@ -3231,7 +3247,13 @@ async saveCredentialsToFile(filePath, newData) {
                     logger.error('[Kiro] Stream error response body:', responseBodyPreview);
                 }
             }
-            logger.error(`[Kiro] Stream API call failed (Status: ${status}, Code: ${errorCode}):`,  error.message);
+            // Application deadlines carry a local status. Do not route them
+            // through the HTTP 5xx credential handling above.
+            const phase = status != null ? 'http_error' : !stream ? 'waiting_headers'
+                : meaningfulEventSeen ? 'streaming' : 'waiting_first_event';
+            logger.error(`[Kiro] Stream API call failed (Status: ${status ?? error.status ?? 'none'}, Code: ${errorCode ?? 'unknown'}):`,
+                error.message, `phase=${phase} attempt=${retryCount + 1} elapsedMs=${Math.round(performance.now() - requestStartedAt)}`);
+            if (error === timeoutError) error.kiroStreamFailureLogged = true;
             throw error;
         } finally {
             if (refusalCategory) {
@@ -3956,7 +3978,7 @@ async saveCredentialsToFile(filePath, newData) {
                 if (typeof error.recoveryHint === 'string') error.recoveryHint = error.recoveryHint.replace(unsentClaim, neutralNotice);
                 if (typeof error.message === 'string') error.message = error.message.replace(unsentClaim, neutralNotice);
             }
-            if (!signal?.aborted && !error.isEmptyUpstreamResponse && !error.isKiroAccountUnavailable) {
+            if (!signal?.aborted && !error.isEmptyUpstreamResponse && !error.isKiroAccountUnavailable && !error.kiroStreamFailureLogged) {
                 logger.error('[Kiro] Error in streaming generation:', error?.stack || error?.message || String(error));
             }
             throw error;

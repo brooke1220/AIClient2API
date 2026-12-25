@@ -86,6 +86,7 @@
 | `KIRO_PROMPT_CACHE_MAX_ENTRIES` | 65536 | 进程内前缀账本上限，最多 1048576；重启后冷启动，多实例不共享。 |
 | `KIRO_PROMPT_CACHE_MIN_TOKENS_BY_MODEL` | `{}` | 按最终上游模型 ID 覆盖本地门槛，须为正整数；默认 Sonnet 1024，其它 4096，不代表已验证的 Kiro 门槛。 |
 | `SSE_HEARTBEAT_INTERVAL_MS` | 15000 | SSE 心跳间隔；0 关闭。不会在背压期间继续堆积心跳。 |
+| `KIRO_SIDECAR_CONNECT_MAX_RETRIES` | 1 | 只限制 Kiro Sidecar 返回 `CONNECT_TIMEOUT` 后的额外重试次数。0 关闭该类重试，非法值回退到 1。所有网络重试合计仍受 `REQUEST_MAX_RETRIES` 限制。 |
 | `KIRO_FIRST_EVENT_TIMEOUT_MS` | 30000 | 从实际发起上游请求开始，等待有意义的文本、思考或工具事件；元数据字节不算首事件。0 关闭。 |
 | `KIRO_REFRESH_AHEAD_MINUTES` | 10 | 请求侧与定时检查共用的提前续期窗口；独立于 `CRON_NEAR_MINUTES` 检查频率。必须是正数，无效值回退默认。 |
 | `KIRO_REFRESH_JITTER_MS` | 30000 | 按凭据身份确定性地增加 0 到该值的提前量，错开批量续期；0 关闭。 |
@@ -115,7 +116,11 @@
 
 Kiro 的上游尝试期限与下游写入期限分别管理；上游结束不意味着客户端已经接收完数据。Kiro 明确账号限流与启用 `RATE_LIMIT_COOLDOWN_ENABLED` 的通用限流，其显式 `Retry-After` 不受 `RATE_LIMIT_COOLDOWN_MAX_MS` 截短，恢复时间不会早于上游要求；模型容量限流不进入账号冷却，其它渠道保留原有策略。`REQUEST_MAX_RETRIES=0` 关闭 Kiro 网络重试，`CREDENTIAL_SWITCH_MAX_RETRIES=0` 关闭 Kiro 凭证切换重试；空响应预算仍由原有 `EMPTY_RESPONSE_MAX_RETRIES` 独立控制。
 
-`REQUEST_MAX_RETRIES` 默认 3，表示首次尝试之外的重试次数。Kiro 接受非负安全整数及转换后满足该条件的数字字符串（包括科学计数法）；负数、小数、空值或非法值回退为 3。既有配置没有约定额外的业务上限，本次不静默截短显式配置。重试采用指数退避，配置很大的次数会显著延长失败等待；应优先使用默认值或较小预算，并通过调用方取消控制整个请求生命周期。
+`REQUEST_MAX_RETRIES` 默认 3，表示首次尝试之外的网络重试次数。Kiro 接受非负安全整数及转换后满足该条件的数字字符串（包括科学计数法）。负数、小数、空值或非法值回退为 3。重试采用指数退避，配置很大的次数会显著延长失败等待。
+
+Sidecar 连续建连超时时，按默认建连时限 10 秒、首次退避 1 秒计算，两次尝试合计约 21 秒，另加请求体接收、排队与构建时间。需要恢复此前的重试次数时，在 `configs/config.json` 中将 `KIRO_SIDECAR_CONNECT_MAX_RETRIES` 设为与 `REQUEST_MAX_RETRIES` 相同的值。已输出内容或调用方已取消时不会重放。
+
+排查时按同一个请求 ID 查看 `[Kiro Stream] sidecar` 行。每行记录错误码、Sidecar 状态码、传输路径、代理协议、本次尝试和累计耗时，以及是否退避重试。首事件超时日志中的 `waiting_headers` 表示还没收到上游响应头，`waiting_first_event` 表示已有响应头但缺少有效模型事件。客户端断开按阶段记录，`after_first_write` 仅表示服务端已接受首次模型事件写入。
 
 本轮修复参考固定源码快照：`kiro-gateway@a5292ca` 的指定凭证/匹配注册文件与截断优先工具映射，`Kiro-Go@f8f6071` 的明确暂停处理，`sub2api@9c2cca9` 的权威可调度状态复查，以及 `new-api@7de10f2` 的逐次下游写入期限。参考设计只用于对应的 Kiro 修复，没有迁移其它平台的配额规则或改变其它渠道默认行为。UUID 代理绑定与 API Key runtime origin 的待验证问题不在本轮修复范围内。
 

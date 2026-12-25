@@ -242,11 +242,14 @@ describe('business endpoint selection precedes transport wrapping', () => {
 
 describe('independent stream timeout budgets', () => {
     test('metadata-only activity does not disable the first meaningful-event deadline', async () => {
+        logger.error.mockClear();
         const upstream = openStream(); upstream.push(frame('contextUsageEvent', { contextUsagePercentage: 1 }));
         const backend = service([], { KIRO_FIRST_EVENT_TIMEOUT_MS: 15 }); backend._requestWithBuilderEndpointRouting.mockResolvedValue({ data: upstream });
         // The stalled account sent headers, so it is the session-bound one: its retry must look elsewhere.
         await expect(bounded(collect(backend.generateContentStream(model, request())))).rejects.toMatchObject({ status: 504,
             isRetryableUpstreamResponseFailure: true, preferOtherAccount: true });
+        expect(logger.error).toHaveBeenCalledTimes(1);
+        expect(logger.error.mock.calls[0].join(' ')).toMatch(/Status: 504, Code: KIRO_STREAM_INTEGRITY.*first meaningful event timeout.*phase=waiting_first_event/);
         expect(upstream.destroyed).toBe(true);
     });
     test('the internal no-tool placeholder cannot disable the first-event deadline', async () => {
@@ -265,9 +268,11 @@ describe('independent stream timeout budgets', () => {
         expect(upstream.destroyed).toBe(true);
     });
     test('an attempt deadline never aborts the shared client cancellation signal', async () => {
+        logger.error.mockClear();
         const backend = service([], { KIRO_FIRST_EVENT_TIMEOUT_MS: 15 }); const controller = new AbortController();
         backend._requestWithBuilderEndpointRouting.mockImplementation(({ signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })));
         await expect(bounded(collect(backend.generateContentStream(model, request(), { signal: controller.signal })))).rejects.toMatchObject({ status: 504 });
+        expect(logger.error.mock.calls[0].join(' ')).toMatch(/Status: 504.*phase=waiting_headers/);
         expect(controller.signal.aborted).toBe(false); expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
     });
 });

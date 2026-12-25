@@ -249,6 +249,20 @@ describe('Kiro public stream handler write deadlines', () => {
 describe('Kiro request timing covers account selection', () => {
     afterEach(() => jest.restoreAllMocks());
 
+    test('a cancelled upload logs its size and phase without exposing the request', async () => {
+        logger.info.mockClear();
+        const req = new EventEmitter(), res = response();
+        req.headers = {};
+        const pending = handleContentGenerationRequest(req, res, null, ENDPOINT_TYPE.OPENAI_RESPONSES,
+            { MODEL_PROVIDER: KIRO, PROMPT_LOG_MODE: 'none' }, null, pool(), null);
+        req.emit('data', Buffer.from('private'));
+        req.emit('aborted');
+        await settles(pending, res);
+        expect(logger.info).toHaveBeenCalledWith(expect.stringMatching(/Request cancelled phase=reading_body bytes=7 elapsedMs=\d+/));
+        expect(JSON.stringify(logger.info.mock.calls)).not.toContain('private');
+        expect(res.writeHead).not.toHaveBeenCalled();
+    });
+
     test('a queued selection remains in the shared baseline through the first accepted text', async () => {
         logger.info.mockClear();
         const req = new EventEmitter(), res = response(); req.headers = {};

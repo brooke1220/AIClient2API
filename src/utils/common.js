@@ -1264,9 +1264,12 @@ export async function handleStreamRequest(res, service, model, requestBody, from
 
     // 监听客户端断开连接事件（命名函数，便于移除）
     const onClientClose = () => {
+        if (kiroTiming && !clientDisconnected.value) {
+            kiroTiming.clientClosedAt = performance.now();
+        }
         clientDisconnected.value = true;
         upstreamAbortController.abort();
-        logger.info('[Stream] Client disconnected, stopping stream processing');
+        if (!isKiroStream) logger.info('[Stream] Client disconnected, stopping stream processing');
     };
     
     const onClientError = (err) => {
@@ -1626,6 +1629,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         // The client may have disconnected while routing or waiting for an
         // account slot, before this handler installed its close listener.
         if (clientDisconnected.value || res.destroyed || res.writableEnded) {
+            if (kiroTiming && !isRetry) kiroTiming.clientClosedAt = performance.now();
             clientDisconnected.value = true;
             upstreamAbortController.abort();
             responseClosed = true;
@@ -1868,7 +1872,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (isKiroStream) pooluuid = retryContext?.slotLease?.uuid || pooluuid;
         // 如果客户端已断开，不需要发送错误响应
         if (clientDisconnected.value) {
-            logger.info('[Stream] Skipping error response due to client disconnect');
+            if (!isKiroStream) logger.info('[Stream] Skipping error response due to client disconnect');
             responseClosed = true;
             return;
         }
@@ -1894,7 +1898,7 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         }
 
         if (error.isKiroAccountUnavailable) logger.info(`[Stream] Kiro account unavailable (${error.kiroUnavailableReason}); evaluating recovery`);
-        else logger.error('\n[Server] Error during stream processing:', error.stack);
+        else if (!isKiroStream || !error.kiroStreamFailureLogged) logger.error('[Server] Error during stream processing:', error.stack || error.message);
 
         // 如果已经发送了数据（包括 metadata），不进行重试（避免响应数据损坏或顺序错误）
         if (anyDataSent) {
@@ -2113,6 +2117,12 @@ export async function handleStreamRequest(res, service, model, requestBody, from
         if (!isRetry) {
             res.off('close', onClientClose);
             res.off('error', onClientError);
+            // Socket callbacks may execute outside the request's logging context.
+            if (kiroTiming?.clientClosedAt != null) {
+                const phase = !streamHeadersSent.value ? 'before_generation'
+                    : kiroTiming.firstEventWritten ? 'after_first_write' : 'before_first_write';
+                logger.info(`[Kiro Stream] Client disconnected phase=${phase} elapsedMs=${Math.round(kiroTiming.clientClosedAt - kiroTiming.startedAt)}`);
+            }
         }
         
         // 只在非重试且已实际提交 SSE 流时才发送结束标记
@@ -2282,7 +2292,7 @@ export async function handleUnaryRequest(res, service, model, requestBody, fromP
         if (retryContext?.upstreamAbortController?.signal.aborted || res.destroyed) return;
         // Resolve the account through its lease after a concurrent UUID rotation.
         if (isKiroRequest) pooluuid = retryContext?.slotLease?.uuid || pooluuid;
-        logger.error('\n[Server] Error during unary processing:', error.stack);
+        if (!isKiroRequest || !error.kiroStreamFailureLogged) logger.error('[Server] Error during unary processing:', error.stack || error.message);
 
         // 协议策略识别出的可重试终止失败和 provider core 抛出的空响应共享独立的小额预算，
         // 不占用凭证切换预算；重试沿用同一 requestBody，不增加会话历史。
@@ -2620,10 +2630,10 @@ export async function handleModelListRequest(req, res, service, endpointType, CO
 export async function handleContentGenerationRequest(req, res, service, endpointType, CONFIG, PROMPT_LOG_FILENAME, providerPoolManager, pooluuid, requestPath = null) {
     const requestStartedAt = performance.now();
     const cancellation = clientRequestCancellation(req, res);
+    const bodyTiming = {};
     let ownedSlotLease = null;
     try {
         cancellation.controller.signal.throwIfAborted();
-        const bodyTiming = {};
         const originalRequestBody = await getRequestBody(req, {
             maxBytes: CONFIG.REQUEST_BODY_MAX_BYTES, signal: cancellation.controller.signal, timing: bodyTiming
         });
@@ -2824,6 +2834,10 @@ export async function handleContentGenerationRequest(req, res, service, endpoint
         } catch (e) { /* 静默失败，不影响主流程 */ }
     } catch (error) {
         if (!cancellation.controller.signal.aborted) throw error;
+        if (isKiroProviderType(CONFIG.MODEL_PROVIDER)) {
+            const phase = bodyTiming.endMs == null ? 'reading_body' : 'preparing_request';
+            logger.info(`[Kiro Timing] Request cancelled phase=${phase} bytes=${bodyTiming.bytes ?? 0} elapsedMs=${Math.round(performance.now() - requestStartedAt)}`);
+        }
     } finally {
         ownedSlotLease?.release();
         cancellation.cleanup();
@@ -2968,6 +2982,7 @@ export function handleError(res, error, provider = null, fromProvider = null, re
     const rawStatusCode = error.response?.status || error.statusCode || error.status || error.code || 500;
     const statusCode = ensureValidStatusCode(rawStatusCode);
     const headers = { 'Content-Type': 'application/json', ...retryAfterResponseHeaders(error) };
+    if (error.isLocalAuthError) logger.warn('[Server] Local API authentication failed (401)');
     
     // 如果没有提供 fromProvider 但提供了 req，尝试从路径推断
     if (!fromProvider && req && req.url) {
@@ -2997,7 +3012,9 @@ export function handleError(res, error, provider = null, fromProvider = null, re
     switch (statusCode) {
         case 401:
             errorMessage = 'Authentication failed. Please check your credentials.';
-            suggestions = providerSuggestions.auth;
+            suggestions = error.isLocalAuthError
+                ? ['Check the API key configured for this API server and send it in the appropriate authentication header.']
+                : providerSuggestions.auth;
             break;
         case 403:
             errorMessage = 'Access forbidden. Insufficient permissions.';
@@ -3025,14 +3042,14 @@ export function handleError(res, error, provider = null, fromProvider = null, re
     }
 
     errorMessage = hasOriginalMessage ? error.message.trim() : errorMessage;
-    logger.error(`\n[Server] Request failed (${statusCode}): ${errorMessage}`);
-    if (suggestions.length > 0) {
+    if (!error.isLocalAuthError) logger.error(`[Server] Request failed (${statusCode}): ${errorMessage}`);
+    if (!error.isLocalAuthError && suggestions.length > 0) {
         logger.error('[Server] Suggestions:');
         suggestions.forEach((suggestion, index) => {
             logger.error(`  ${index + 1}. ${suggestion}`);
         });
     }
-    logger.error('[Server] Full error details:', error.stack);
+    if (error.stack) logger.error('[Server] Full error details:', error.stack);
 
     // 检查响应流是否已关闭或结束
     if (res.writableEnded || res.destroyed) {

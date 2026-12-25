@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import { performance } from 'node:perf_hooks';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import axios from 'axios';
 import { jest } from '@jest/globals';
 
 jest.mock('open', () => ({ __esModule: true, default: jest.fn() }));
@@ -13,6 +14,7 @@ jest.mock('../src/utils/logger.js', () => ({
 
 import logger from '../src/utils/logger.js';
 import { KiroApiService, KIRO_HTTPS_AGENT } from '../src/providers/claude/claude-kiro.js';
+import { markKiroSidecarError, requestViaKiroSidecar } from '../src/providers/claude/kiro-sidecar-transport.js';
 import { KiroApiServiceAdapter } from '../src/providers/adapter.js';
 import * as serviceManager from '../src/services/service-manager.js';
 import { handleStreamRequest, handleUnifiedResponse } from '../src/utils/common.js';
@@ -133,6 +135,75 @@ function runHandler(service, response, pool = null, retryContext = { CONFIG: {},
         'none', null, pool, pool ? 'test-account' : null, null, retryContext
     );
 }
+
+describe('Kiro sidecar connection failures', () => {
+    beforeEach(() => jest.clearAllMocks());
+    afterEach(() => jest.restoreAllMocks());
+
+    const dialError = () => markKiroSidecarError(new Error('dial failed'), 'CONNECT_TIMEOUT', true);
+
+    test.each([
+        [undefined, 3, 2], ['0', 3, 1], ['2', 3, 3], [3, 1, 2], [1, 0, 1], [-1, 3, 2], [null, 3, 2]
+    ])('timeout limit %p with global limit %p sends %i attempts', async (limit, globalLimit, attempts) => {
+        const service = createService({ KIRO_SIDECAR_CONNECT_MAX_RETRIES: limit, REQUEST_MAX_RETRIES: globalLimit });
+        service._requestWithBuilderEndpointRouting.mockImplementation(async () => { throw dialError(); });
+        await expect(collect(service.generateContentStream(MODEL, request()))).rejects.toMatchObject({
+            code: 'CONNECT_TIMEOUT', skipErrorCount: true, shouldSwitchCredential: false,
+            isRetryableUpstreamResponseFailure: false
+        });
+        expect(service._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(attempts);
+    });
+
+    test('unrelated failures leave the connect retry available inside the global budget', async () => {
+        const service = createService({ REQUEST_MAX_RETRIES: 3 });
+        const route = service._requestWithBuilderEndpointRouting;
+        route.mockRejectedValueOnce(markKiroSidecarError(new Error('reset'), 'CONNECT_ERROR', true))
+            .mockRejectedValueOnce(dialError());
+        const options = Object.freeze({});
+        expect(await collect(service.streamApiReal('', MODEL, request(), false, 0, options)))
+            .toEqual([{ type: 'content', content: 'hello' }]);
+        expect(route).toHaveBeenCalledTimes(3);
+        expect(route.mock.calls[2][2]._transportContext).toBe(route.mock.calls[0][2]._transportContext);
+        expect(logger.error).not.toHaveBeenCalled();
+    });
+
+    test('a sidecar failure after a text delta cannot replay the request', async () => {
+        const service = createService({ REQUEST_MAX_RETRIES: 3 });
+        const upstream = openStream();
+        service._requestWithBuilderEndpointRouting.mockResolvedValue({ data: upstream });
+        const stream = service.streamApiReal('', MODEL, request());
+        upstream.push(textFrame('partial'));
+        expect((await stream.next()).value).toEqual({ type: 'content', content: 'partial' });
+        const failure = markKiroSidecarError(new Error('reset'), 'SIDECAR_STREAM_ERROR', true);
+        upstream.destroy(failure);
+        await expect(bounded(stream.next())).rejects.toBe(failure);
+        expect(service._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
+        expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    test('a sidecar error envelope logs one redacted retry and one terminal error without account penalties', async () => {
+        const service = createService({ REQUEST_MAX_RETRIES: 3, NODE_PROXY_URL: 'socks5://user:private@proxy.invalid:1080' });
+        const sidecar = { baseUrl: 'http://127.0.0.1:9091', localToken: 'local-secret' };
+        const send = jest.spyOn(axios, 'request').mockImplementation(async () => ({
+            status: 502, headers: { 'x-kiro-protocol-version': '1', 'x-kiro-response-source': 'sidecar' },
+            data: Readable.from([JSON.stringify({ source: 'sidecar', code: 'CONNECT_TIMEOUT', retryable: true })])
+        }));
+        service._requestWithBuilderEndpointRouting.mockImplementation(config =>
+            requestViaKiroSidecar(null, config, service.config, sidecar));
+        const pool = { releaseSlot: jest.fn(), markProviderHealthy: jest.fn(), markProviderUnhealthy: jest.fn() };
+        const res = responseMock();
+        await runHandler(service, res, pool);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(logger.warn).toHaveBeenCalledWith(expect.stringMatching(/CONNECT_TIMEOUT status=502 .*proxy=socks5 attempt=1 .*retryInMs=1/));
+        expect(logger.error).toHaveBeenCalledTimes(1);
+        expect(logger.error).toHaveBeenCalledWith(expect.stringMatching(/CONNECT_TIMEOUT .*attempt=2 attemptMs=\d+ elapsedMs=\d+ retry=false/));
+        expect(JSON.stringify([logger.warn.mock.calls, logger.error.mock.calls])).not.toMatch(/private|proxy\.invalid|local-secret|mock-token/);
+        expect(pool.markProviderUnhealthy).not.toHaveBeenCalled();
+        expect(pool.markProviderHealthy).not.toHaveBeenCalled();
+        expect(pool.releaseSlot).toHaveBeenCalledTimes(1);
+        expect(res.write.mock.calls.flat().join('')).toContain('CONNECT_TIMEOUT');
+    });
+});
 
 describe('Kiro streaming latency and lifecycle', () => {
     beforeEach(() => jest.clearAllMocks());
@@ -654,11 +725,27 @@ describe('SSE cancellation reaches the Kiro transport', () => {
         response.emit('close');
         await bounded(pending);
         expect(upstreamSignal.aborted).toBe(true);
+        expect(logged('info', 'Client disconnected phase=before_first_write')()).toBe(true);
         expect(service._requestWithBuilderEndpointRouting).toHaveBeenCalledTimes(1);
         expect(response.write).not.toHaveBeenCalled();
         expect(pool.releaseSlot).toHaveBeenCalledWith('claude-kiro-oauth', 'test-account');
         expect(pool.markProviderUnhealthy).not.toHaveBeenCalled();
         expect(response.listenerCount('close')).toBe(0);
+    });
+
+    test('a client closing after output gets one request-scoped disconnect log', async () => {
+        const service = createService();
+        const upstream = openStream();
+        upstream.push(textFrame('hello'));
+        service._requestWithBuilderEndpointRouting.mockResolvedValue({ data: upstream });
+        const response = responseMock();
+        const pending = runHandler(service, response);
+        await waitFor(logged('info', 'First downstream text accepted'));
+        response.emit('close');
+        await bounded(pending);
+        const closed = logger.info.mock.calls.filter(([message]) => /disconnect/i.test(message));
+        expect(closed).toEqual([[expect.stringMatching(/Client disconnected phase=after_first_write elapsedMs=\d+/)]]);
+        expect(upstream.destroyed).toBe(true);
     });
 
     test('disconnect while the upstream is silent destroys it and finishes promptly', async () => {
@@ -764,6 +851,7 @@ describe('SSE cancellation reaches the Kiro transport', () => {
         await bounded(runHandler(service, response, pool));
         expect(service._requestWithBuilderEndpointRouting).not.toHaveBeenCalled();
         expect(response.flushHeaders).not.toHaveBeenCalled();
+        expect(logged('info', 'Client disconnected phase=before_generation')()).toBe(true);
         expect(pool.releaseSlot).toHaveBeenCalledTimes(1);
         expect(pool.markProviderUnhealthy).not.toHaveBeenCalled();
     });

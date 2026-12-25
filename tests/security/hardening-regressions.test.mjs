@@ -97,12 +97,17 @@ async function post(url, data) {
 
 test('request and default auth logs omit API key values without changing authentication', async (t) => {
     const info = t.mock.method(logger, 'info', () => {});
+    const warn = t.mock.method(logger, 'warn', () => {});
+    const error = t.mock.method(logger, 'error', () => {});
     const rejectedKeys = ['fixture-rejected-query', 'fixture-rejected-goog', 'fixture-rejected-api'];
     const route = '/v1/logging-regression';
     const denied = await request(`${route}?key=${rejectedKeys[0]}`, {
         headers: { 'x-goog-api-key': rejectedKeys[1], 'x-api-key': rejectedKeys[2] }
     });
     assert.equal(denied.status, 401);
+    assert.match(JSON.parse(denied.body).error.suggestions[0], /this API server/);
+    assert.ok(warn.mock.calls.some(call => call.arguments[0] === '[Server] Local API authentication failed (401)'));
+    assert.equal(error.mock.calls.length, 0);
     const accepted = await request(`${route}?key=${appConfig.REQUIRED_API_KEY}`);
     assert.equal(accepted.status, 404); // Valid key proceeds to normal routing.
 

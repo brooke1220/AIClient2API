@@ -99,9 +99,12 @@ export async function requestViaKiroSidecar(instance, routed, config, context) {
             throw markKiroSidecarError(new Error('Invalid Kiro sidecar error body'), 'SIDECAR_PROTOCOL_ERROR');
         }
         const valid = response.status >= 400 && detail?.source === 'sidecar'
-            && typeof detail.code === 'string' && typeof detail.retryable === 'boolean';
+            && typeof detail.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(detail.code) && typeof detail.retryable === 'boolean';
         const error = new Error(valid ? `Kiro sidecar ${detail.code}` : 'Invalid Kiro sidecar error body');
         error.response = response;
+        // Report only the scheme used by this attempt, never the URL or credentials.
+        const proxy = prepared.headers.get('X-Proxy-Url');
+        error.kiroProxyType = proxy ? /^(https?|socks(?:4a?|5h?)?):/i.exec(proxy)?.[1].toLowerCase() ?? 'other' : 'none';
         throw markKiroSidecarError(error, valid ? detail.code : 'SIDECAR_PROTOCOL_ERROR', valid && detail.retryable);
     }
     delete response.headers['x-kiro-response-source'];

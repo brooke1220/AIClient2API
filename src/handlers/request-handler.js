@@ -219,7 +219,7 @@ export function createRequestHandler(config, providerPoolManager) {
                     }
                     if (!authResult.authorized) {
                         // 没有认证插件授权，使用 handleError 返回 401
-                        handleError(res, { status: 401, message: 'Unauthorized: API key is invalid or missing.' }, currentConfig.MODEL_PROVIDER, null, req);
+                        handleError(res, { status: 401, isLocalAuthError: true, message: 'Unauthorized: API key is invalid or missing.' }, currentConfig.MODEL_PROVIDER, null, req);
                         return;
                     }
                     
