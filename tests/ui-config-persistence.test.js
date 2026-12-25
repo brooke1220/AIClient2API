@@ -34,6 +34,8 @@ describe('management configuration persistence', () => {
     const settings = {
         KIRO_DYNAMIC_MODELS: true,
         KIRO_REQUEST_TRACE: true,
+        KIRO_TOOL_STREAM_MODE: 'incremental', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 2,
+        KIRO_FIRST_EVENT_TIMEOUT_MS: 1001, KIRO_STREAM_IDLE_TIMEOUT_MS: 150000,
         KIRO_MODEL_CACHE_TTL_MS: 120000,
         KIRO_REFRESH_AHEAD_MINUTES: 2.5,
         KIRO_REFRESH_JITTER_MS: 1234,
@@ -97,7 +99,9 @@ describe('management configuration persistence', () => {
 
     test('disabling discovery and tracing and setting zero cache and jitter survive a second save', async () => {
         expect((await save(settings)).statusCode).toBe(200);
-        const disabled = { KIRO_DYNAMIC_MODELS: false, KIRO_REQUEST_TRACE: false, KIRO_MODEL_CACHE_TTL_MS: 0, KIRO_REFRESH_JITTER_MS: 0 };
+        const disabled = { KIRO_DYNAMIC_MODELS: false, KIRO_REQUEST_TRACE: false, KIRO_MODEL_CACHE_TTL_MS: 0, KIRO_REFRESH_JITTER_MS: 0,
+            KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 0,
+            KIRO_FIRST_EVENT_TIMEOUT_MS: 0, KIRO_STREAM_IDLE_TIMEOUT_MS: 0 };
         expect((await save(disabled)).statusCode).toBe(200);
         expect(await readSaved()).toMatchObject({ ...settings, ...disabled });
         const page = response();
@@ -114,6 +118,8 @@ describe('management configuration persistence', () => {
         expect(page.body).toMatchObject({
             KIRO_DYNAMIC_MODELS: false, KIRO_MODEL_CACHE_TTL_MS: 300000,
             KIRO_REQUEST_TRACE: false,
+            KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1,
+            KIRO_FIRST_EVENT_TIMEOUT_MS: 30000, KIRO_STREAM_IDLE_TIMEOUT_MS: 120000,
             KIRO_REFRESH_AHEAD_MINUTES: 10, KIRO_REFRESH_JITTER_MS: 30000,
             KIRO_REFRESH_WAIT_TIMEOUT_MS: 15000,
             KIRO_PROMPT_CACHE_MODE: 'off', KIRO_PROMPT_CACHE_POLICY: 'auto',
@@ -212,6 +218,7 @@ describe('management configuration persistence', () => {
     });
 
     test.each([
+        ['KIRO_FIRST_EVENT_TIMEOUT_MS', 2147483647], ['KIRO_STREAM_IDLE_TIMEOUT_MS', 1],
         ['KIRO_PROMPT_CACHE_DEFAULT_TTL_MS', 1], ['KIRO_PROMPT_CACHE_DEFAULT_TTL_MS', 3600000],
         ['KIRO_PROMPT_CACHE_MAX_ENTRIES', 1], ['KIRO_PROMPT_CACHE_MAX_ENTRIES', 1048576]
     ])('accepts the boundary %s = %p', async (field, value) => {
@@ -223,6 +230,10 @@ describe('management configuration persistence', () => {
         ['KIRO_DYNAMIC_MODELS', 'invalid'], ['KIRO_DYNAMIC_MODELS', null],
         ['KIRO_REQUEST_TRACE', 'on'], ['KIRO_REQUEST_TRACE', null], ['KIRO_REQUEST_TRACE', 1],
         ['KIRO_REQUEST_API', 'unknown'],
+        ['KIRO_TOOL_STREAM_MODE', 'partial'], ['KIRO_TOOL_STREAM_MODE', true],
+        ['KIRO_SIDECAR_CONNECT_MAX_RETRIES', -1], ['KIRO_SIDECAR_CONNECT_MAX_RETRIES', 0.5],
+        ['KIRO_FIRST_EVENT_TIMEOUT_MS', 2147483648], ['KIRO_FIRST_EVENT_TIMEOUT_MS', ''],
+        ['KIRO_STREAM_IDLE_TIMEOUT_MS', -1], ['KIRO_STREAM_IDLE_TIMEOUT_MS', null],
         ['KIRO_MODEL_CACHE_TTL_MS', -1], ['KIRO_MODEL_CACHE_TTL_MS', null],
         ['KIRO_MODEL_CACHE_TTL_MS', ''], ['KIRO_MODEL_CACHE_TTL_MS', 1.5],
         ['KIRO_REFRESH_AHEAD_MINUTES', 0], ['KIRO_REFRESH_AHEAD_MINUTES', -1],

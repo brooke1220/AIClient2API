@@ -3370,11 +3370,14 @@ async saveCredentialsToFile(filePath, newData) {
         const unmatchedLegacyTools = new Set();
         const toolSignature = (name, input) => crypto.createHash('sha256')
             .update(name).update('\0').update(JSON.stringify(input)).digest('hex');
-        const toolStream = incrementalTools ? new KiroToolStream(toolAssembler, {
+        // CreateResponse confirms calls at response.completed. Hold later text and
+        // reasoning in order even when arguments must be validated before emission.
+        options.kiroCreateResponse ??= this._usesCreateResponse();
+        const toolStream = (incrementalTools || options.kiroCreateResponse) ? new KiroToolStream(toolAssembler, {
             maxQueueBytes: this.config.KIRO_MAX_TOOL_STREAM_QUEUE_BYTES,
             maxQueueEvents: this.config.KIRO_MAX_TOOL_STREAM_QUEUE_EVENTS,
             placeholderName: KIRO_PLACEHOLDER_TOOL_NAME,
-            shouldStream: () => legacyToolSignatures.size === 0
+            shouldStream: () => incrementalTools && legacyToolSignatures.size === 0
         }) : null;
 
         const ensureBlockStart = (blockType) => {

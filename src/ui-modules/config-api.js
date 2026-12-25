@@ -23,6 +23,7 @@ function parseKiroSettings(config) {
     const settings = {};
     for (const [field, choices] of [
         ['KIRO_REQUEST_API', ['create-response', 'generate-assistant-response']],
+        ['KIRO_TOOL_STREAM_MODE', ['validated', 'incremental']],
         ['KIRO_PROMPT_CACHE_MODE', ['off', 'observe', 'estimate']],
         ['KIRO_PROMPT_CACHE_POLICY', ['auto', 'explicit', 'history']]
     ]) {
@@ -39,6 +40,9 @@ function parseKiroSettings(config) {
         settings[field] = parseBooleanConfig(value);
     }
     for (const [field, allowZero, integer, max] of [
+        ['KIRO_SIDECAR_CONNECT_MAX_RETRIES', true, true, Number.MAX_SAFE_INTEGER],
+        ['KIRO_FIRST_EVENT_TIMEOUT_MS', true, true, 2147483647],
+        ['KIRO_STREAM_IDLE_TIMEOUT_MS', true, true, 2147483647],
         ['KIRO_MODEL_CACHE_TTL_MS', true, true, Number.MAX_SAFE_INTEGER],
         ['KIRO_REFRESH_AHEAD_MINUTES', false, false, Number.MAX_SAFE_INTEGER / 60000],
         ['KIRO_REFRESH_JITTER_MS', true, true, Number.MAX_SAFE_INTEGER],
@@ -163,6 +167,10 @@ export async function handleGetConfig(req, res, currentConfig) {
         CRON_NEAR_MINUTES: currentConfig.CRON_NEAR_MINUTES,
         CRON_REFRESH_TOKEN: currentConfig.CRON_REFRESH_TOKEN,
         KIRO_DYNAMIC_MODELS: currentConfig.KIRO_DYNAMIC_MODELS === true,
+        KIRO_TOOL_STREAM_MODE: currentConfig.KIRO_TOOL_STREAM_MODE ?? 'validated',
+        KIRO_SIDECAR_CONNECT_MAX_RETRIES: currentConfig.KIRO_SIDECAR_CONNECT_MAX_RETRIES ?? 1,
+        KIRO_FIRST_EVENT_TIMEOUT_MS: currentConfig.KIRO_FIRST_EVENT_TIMEOUT_MS ?? 30000,
+        KIRO_STREAM_IDLE_TIMEOUT_MS: currentConfig.KIRO_STREAM_IDLE_TIMEOUT_MS ?? 120000,
         KIRO_REQUEST_TRACE: currentConfig.KIRO_REQUEST_TRACE === true,
         KIRO_REQUEST_API: currentConfig.KIRO_REQUEST_API ?? 'create-response',
         KIRO_MODEL_CACHE_TTL_MS: currentConfig.KIRO_MODEL_CACHE_TTL_MS ?? 300000,
@@ -483,6 +491,10 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                 CRON_NEAR_MINUTES: currentConfig.CRON_NEAR_MINUTES,
                 CRON_REFRESH_TOKEN: currentConfig.CRON_REFRESH_TOKEN,
                 KIRO_DYNAMIC_MODELS: currentConfig.KIRO_DYNAMIC_MODELS,
+                KIRO_TOOL_STREAM_MODE: currentConfig.KIRO_TOOL_STREAM_MODE,
+                KIRO_SIDECAR_CONNECT_MAX_RETRIES: currentConfig.KIRO_SIDECAR_CONNECT_MAX_RETRIES,
+                KIRO_FIRST_EVENT_TIMEOUT_MS: currentConfig.KIRO_FIRST_EVENT_TIMEOUT_MS,
+                KIRO_STREAM_IDLE_TIMEOUT_MS: currentConfig.KIRO_STREAM_IDLE_TIMEOUT_MS,
                 KIRO_REQUEST_TRACE: currentConfig.KIRO_REQUEST_TRACE,
                 KIRO_REQUEST_API: currentConfig.KIRO_REQUEST_API,
                 KIRO_MODEL_CACHE_TTL_MS: currentConfig.KIRO_MODEL_CACHE_TTL_MS,

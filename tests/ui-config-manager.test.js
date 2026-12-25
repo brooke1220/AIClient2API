@@ -29,7 +29,13 @@ describe('Kiro management form', () => {
             ['modelProvider', { querySelectorAll: () => [provider], appendChild: jest.fn() }],
             ['kiroDynamicModels', { checked: false }],
             ['kiroRequestApi', { value: 'create-response' }],
-            ['kiroRequestTrace', { checked: false }],
+            ['kiroRequestTrace', { type: 'checkbox', checked: false, defaultChecked: false, focus: jest.fn() }],
+            ['kiroToolStreamMode', { tagName: 'SELECT', value: 'validated', querySelector: () => ({ value: 'validated' }), focus: jest.fn() }],
+            ['kiroSidecarConnectMaxRetries', { value: '1', defaultValue: '1', focus: jest.fn() }],
+            ['kiroFirstEventTimeoutSeconds', { value: '30', defaultValue: '30', focus: jest.fn() }],
+            ['kiroStreamIdleTimeoutSeconds', { value: '120', defaultValue: '120', focus: jest.fn() }],
+            ['requestMaxRetries', { value: '3' }],
+            ['requestBaseDelay', { value: '1000' }],
             ['kiroModelCacheTtlMs', { value: '300000', focus: jest.fn() }],
             ['kiroRefreshAheadMinutes', { value: '10', focus: jest.fn() }],
             ['kiroRefreshJitterMs', { value: '30000', focus: jest.fn() }],
@@ -105,11 +111,58 @@ describe('Kiro management form', () => {
         expect(apiClient.post).toHaveBeenCalledWith('/config', expect.objectContaining({
             KIRO_DYNAMIC_MODELS: false, KIRO_MODEL_CACHE_TTL_MS: 300000,
             KIRO_REQUEST_API: 'create-response', KIRO_REQUEST_TRACE: false,
+            KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1,
+            KIRO_FIRST_EVENT_TIMEOUT_MS: 30000, KIRO_STREAM_IDLE_TIMEOUT_MS: 120000,
             KIRO_REFRESH_AHEAD_MINUTES: 10, KIRO_REFRESH_JITTER_MS: 30000,
             KIRO_REFRESH_WAIT_TIMEOUT_MS: 15000,
             KIRO_PROMPT_CACHE_MODE: 'off', KIRO_PROMPT_CACHE_POLICY: 'auto',
             KIRO_PROMPT_CACHE_DEFAULT_TTL_MS: 300000, KIRO_PROMPT_CACHE_MAX_ENTRIES: 65536,
             KIRO_PROMPT_CACHE_MIN_TOKENS_BY_MODEL: {}
+        }));
+    });
+
+    test('converts timeouts between seconds and milliseconds and preserves disabled retry settings', async () => {
+        apiClient.get.mockResolvedValue({
+            KIRO_TOOL_STREAM_MODE: 'incremental', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 0,
+            KIRO_FIRST_EVENT_TIMEOUT_MS: 1001, KIRO_STREAM_IDLE_TIMEOUT_MS: 0,
+            REQUEST_MAX_RETRIES: 0, REQUEST_BASE_DELAY: 0
+        });
+        await loadConfiguration();
+        expect(elements.get('kiroToolStreamMode').value).toBe('incremental');
+        expect(Number(elements.get('kiroFirstEventTimeoutSeconds').value)).toBe(1.001);
+        expect(Number(elements.get('kiroStreamIdleTimeoutSeconds').value)).toBe(0);
+        elements.get('kiroStreamIdleTimeoutSeconds').value = '2147483.647';
+        await saveConfiguration();
+        expect(apiClient.post).toHaveBeenNthCalledWith(1, '/config', expect.objectContaining({
+            KIRO_TOOL_STREAM_MODE: 'incremental', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 0,
+            KIRO_FIRST_EVENT_TIMEOUT_MS: 1001, KIRO_STREAM_IDLE_TIMEOUT_MS: 2147483647,
+            REQUEST_MAX_RETRIES: 0, REQUEST_BASE_DELAY: 0
+        }));
+        expect(apiClient.post).toHaveBeenNthCalledWith(2, '/reload-config');
+    });
+
+    test('each streaming reset changes only its own field and waits for Save', async () => {
+        const ids = ['kiroToolStreamMode', 'kiroSidecarConnectMaxRetries', 'kiroFirstEventTimeoutSeconds',
+            'kiroStreamIdleTimeoutSeconds', 'kiroRequestTrace'];
+        const buttons = ids.map(kiroReset => ({ dataset: { kiroReset } }));
+        document.querySelectorAll = selector => selector === '[data-kiro-reset]' ? buttons : [];
+        apiClient.get.mockResolvedValue({
+            KIRO_TOOL_STREAM_MODE: 'incremental', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 3,
+            KIRO_FIRST_EVENT_TIMEOUT_MS: 0, KIRO_STREAM_IDLE_TIMEOUT_MS: 45000, KIRO_REQUEST_TRACE: true
+        });
+        await loadConfiguration();
+        for (const [index, button] of buttons.entries()) {
+            const reset = bindOnce.mock.calls.find(([element]) => element === button)[2];
+            reset();
+            expect(elements.get(ids[index]).focus).toHaveBeenCalled();
+            if (index === 0) expect(Number(elements.get(ids[1]).value)).toBe(3);
+            if (index < 4) expect(elements.get('kiroRequestTrace').checked).toBe(true);
+        }
+        expect(apiClient.post).not.toHaveBeenCalled();
+        await saveConfiguration();
+        expect(apiClient.post).toHaveBeenCalledWith('/config', expect.objectContaining({
+            KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1,
+            KIRO_FIRST_EVENT_TIMEOUT_MS: 30000, KIRO_STREAM_IDLE_TIMEOUT_MS: 120000, KIRO_REQUEST_TRACE: false
         }));
     });
 
@@ -202,7 +255,7 @@ describe('Kiro management form', () => {
         expect(showToast).toHaveBeenCalledWith('common.error', 'config.kiroSettings.cacheInvalidModel', 'error');
     });
 
-    test.each(['kiroPromptCacheMode', 'kiroPromptCachePolicy'])('blocks an invalid %s choice', async id => {
+    test.each(['kiroToolStreamMode', 'kiroPromptCacheMode', 'kiroPromptCachePolicy'])('blocks an invalid %s choice', async id => {
         elements.get(id).value = 'invalid';
         await saveConfiguration();
         expect(apiClient.post).not.toHaveBeenCalled();
@@ -210,6 +263,9 @@ describe('Kiro management form', () => {
     });
 
     test.each([
+        ['kiroFirstEventTimeoutSeconds', ''], ['kiroFirstEventTimeoutSeconds', '-1'],
+        ['kiroFirstEventTimeoutSeconds', '0.0001'], ['kiroStreamIdleTimeoutSeconds', '2147483.648'],
+        ['kiroSidecarConnectMaxRetries', '-1'], ['kiroSidecarConnectMaxRetries', '0.5'],
         ['kiroModelCacheTtlMs', ''], ['kiroModelCacheTtlMs', '-1'], ['kiroModelCacheTtlMs', '1.5'],
         ['kiroRefreshAheadMinutes', '0'], ['kiroRefreshAheadMinutes', 'invalid'],
         ['kiroRefreshJitterMs', '-1'], ['kiroRefreshWaitTimeoutMs', '0'],

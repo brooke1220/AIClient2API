@@ -614,6 +614,54 @@ input:checked + .toggle-slider:before {
     opacity: 0.5;
 }
 
+.kiro-stream-settings .config-row {
+    margin-bottom: 0;
+    column-gap: 1.5rem;
+}
+
+.kiro-stream-settings .form-group {
+    min-width: 0;
+}
+
+.kiro-setting-label {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.75rem;
+    margin-bottom: 0.5rem;
+}
+
+.kiro-setting-label label {
+    margin-bottom: 0;
+}
+
+.kiro-setting-label button {
+    margin-left: auto;
+    padding: 0.25rem 0;
+    border: 0;
+    background: transparent;
+    color: var(--primary-color);
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+.kiro-setting-label button:hover {
+    text-decoration: underline;
+}
+
+.kiro-setting-label input:focus-visible + .toggle-slider {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 3px;
+}
+
+.kiro-stream-settings .form-text {
+    display: block;
+    margin-top: 0.4rem;
+    color: var(--text-secondary);
+    font-size: 0.825rem;
+    line-height: 1.55;
+}
+
 .config-inline-heading {
     margin-bottom: 1rem;
 }

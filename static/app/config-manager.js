@@ -10,6 +10,9 @@ let currentProviderConfigs = null;
 let isCurrentPasswordDefault = false;
 
 const kiroNumberFields = [
+    { key: 'KIRO_SIDECAR_CONNECT_MAX_RETRIES', id: 'kiroSidecarConnectMaxRetries', label: 'connectRetries', defaultValue: 1, allowZero: true, integer: true, max: Number.MAX_SAFE_INTEGER },
+    { key: 'KIRO_FIRST_EVENT_TIMEOUT_MS', id: 'kiroFirstEventTimeoutSeconds', label: 'firstEventTimeout', defaultValue: 30000, allowZero: true, integer: true, max: 2147483647, scale: 1000 },
+    { key: 'KIRO_STREAM_IDLE_TIMEOUT_MS', id: 'kiroStreamIdleTimeoutSeconds', label: 'streamIdleTimeout', defaultValue: 120000, allowZero: true, integer: true, max: 2147483647, scale: 1000 },
     { key: 'KIRO_MODEL_CACHE_TTL_MS', id: 'kiroModelCacheTtlMs', label: 'modelCacheTtl', defaultValue: 300000, allowZero: true, integer: true, max: Number.MAX_SAFE_INTEGER },
     { key: 'KIRO_REFRESH_AHEAD_MINUTES', id: 'kiroRefreshAheadMinutes', label: 'refreshAhead', defaultValue: 10, allowZero: false, integer: false, max: Number.MAX_SAFE_INTEGER / 60000 },
     { key: 'KIRO_REFRESH_JITTER_MS', id: 'kiroRefreshJitterMs', label: 'refreshJitter', defaultValue: 30000, allowZero: true, integer: true, max: Number.MAX_SAFE_INTEGER },
@@ -18,7 +21,8 @@ const kiroNumberFields = [
     { key: 'KIRO_PROMPT_CACHE_MAX_ENTRIES', id: 'kiroPromptCacheMaxEntries', label: 'cacheMaxEntries', defaultValue: 65536, allowZero: false, integer: true, max: 1048576 }
 ];
 
-const kiroCacheSelectFields = [
+const kiroSelectFields = [
+    { key: 'KIRO_TOOL_STREAM_MODE', id: 'kiroToolStreamMode', defaultValue: 'validated', choices: ['validated', 'incremental'] },
     { key: 'KIRO_PROMPT_CACHE_MODE', id: 'kiroPromptCacheMode', defaultValue: 'off', choices: ['off', 'observe', 'estimate'] },
     { key: 'KIRO_PROMPT_CACHE_POLICY', id: 'kiroPromptCachePolicy', defaultValue: 'auto', choices: ['auto', 'explicit', 'history'] }
 ];
@@ -305,6 +309,15 @@ function showChangePasswordModal() {
 }
 
 function initConfigPageHelpers() {
+    for (const button of document.querySelectorAll('[data-kiro-reset]')) {
+        bindOnce(button, 'click', () => {
+            const input = document.getElementById(button.dataset.kiroReset);
+            if (input.type === 'checkbox') input.checked = input.defaultChecked;
+            else if (input.tagName === 'SELECT') input.value = input.querySelector('option[selected]').value;
+            else input.value = input.defaultValue;
+            input.focus();
+        }, 'kiroResetDefault');
+    }
     bindOnce(document.getElementById('kiroPromptCacheAddModel'), 'click', () => {
         addKiroCacheModelRow()?.querySelector('.kiro-cache-model-id').focus();
     }, 'kiroPromptCacheAddModel');
@@ -514,7 +527,7 @@ async function loadConfiguration() {
             const input = document.getElementById(id);
             if (input) input.value = (data[key] ?? defaultValue) / scale;
         }
-        for (const { key, id, defaultValue, choices } of kiroCacheSelectFields) {
+        for (const { key, id, defaultValue, choices } of kiroSelectFields) {
             const input = document.getElementById(id);
             if (input) input.value = choices.includes(data[key]) ? data[key] : defaultValue;
         }
@@ -606,8 +619,8 @@ async function loadConfiguration() {
         if (systemPromptModeEl) systemPromptModeEl.value = data.SYSTEM_PROMPT_MODE || 'append';
         if (promptLogBaseNameEl) promptLogBaseNameEl.value = data.PROMPT_LOG_BASE_NAME || 'prompt_log';
         if (promptLogModeEl) promptLogModeEl.value = data.PROMPT_LOG_MODE || 'none';
-        if (requestMaxRetriesEl) requestMaxRetriesEl.value = data.REQUEST_MAX_RETRIES || 3;
-        if (requestBaseDelayEl) requestBaseDelayEl.value = data.REQUEST_BASE_DELAY || 1000;
+        if (requestMaxRetriesEl) requestMaxRetriesEl.value = String(data.REQUEST_MAX_RETRIES ?? 3);
+        if (requestBaseDelayEl) requestBaseDelayEl.value = String(data.REQUEST_BASE_DELAY ?? 1000);
         if (modelFallbackEnabledEl) modelFallbackEnabledEl.checked = data.MODEL_FALLBACK_ENABLED !== false;
         
         // 坏凭证切换最大重试次数
@@ -803,8 +816,9 @@ async function saveConfiguration(options = {}) {
         if (!input) continue;
         const scaled = Number(input.value) * scale;
         const value = scale === 1 ? scaled : Math.round(scaled);
-        if (String(input.value).trim() === '' || !Number.isFinite(value) ||
-            (allowZero ? value < 0 : value <= 0) || (integer && !Number.isInteger(value)) || value > max
+        if (String(input.value).trim() === '' || !Number.isFinite(value) || input.validity?.valid === false ||
+            (allowZero ? scaled < 0 : value <= 0) || (integer && !Number.isInteger(value)) || value > max
+            || (value === 0 && scaled !== 0)
             || Math.abs(value - scaled) > 1e-6) {
             showToast(t('common.error'), t('config.kiroSettings.invalidNumber', { field: t(`config.kiroSettings.${label}`) }), 'error');
             input.focus();
@@ -812,11 +826,11 @@ async function saveConfiguration(options = {}) {
         }
         config[key] = value;
     }
-    for (const { key, id, choices } of kiroCacheSelectFields) {
+    for (const { key, id, choices } of kiroSelectFields) {
         const input = document.getElementById(id);
         if (!input) continue;
         if (!choices.includes(input.value)) {
-            showToast(t('common.error'), t('config.kiroSettings.cacheInvalidSelection'), 'error');
+            showToast(t('common.error'), t('config.kiroSettings.invalidSelection'), 'error');
             input.focus();
             return;
         }

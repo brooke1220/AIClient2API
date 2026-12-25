@@ -130,6 +130,8 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         KIRO_DYNAMIC_MODELS: false,
         KIRO_CC_BUFFERED: false,
         KIRO_TOOL_STREAM_MODE: 'validated', // validated | incremental; trusted supported live protocols only
+        KIRO_FIRST_EVENT_TIMEOUT_MS: 30000,
+        KIRO_STREAM_IDLE_TIMEOUT_MS: 120000,
         KIRO_MAX_TOOL_STREAM_QUEUE_BYTES: 4 * 1024 * 1024,
         KIRO_MAX_TOOL_STREAM_QUEUE_EVENTS: 4096,
         KIRO_MAX_BUFFERED_RESPONSE_BYTES: 32 * 1024 * 1024,

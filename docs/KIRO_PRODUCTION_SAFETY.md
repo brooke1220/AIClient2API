@@ -64,7 +64,11 @@
 
 管理后台的“配置管理 → Kiro 模型与凭证”支持修改 `KIRO_DYNAMIC_MODELS`、`KIRO_MODEL_CACHE_TTL_MS`、`KIRO_REFRESH_AHEAD_MINUTES`、`KIRO_REFRESH_JITTER_MS` 和 `KIRO_REFRESH_WAIT_TIMEOUT_MS`。保存后自动重载；节点同名配置优先。后台保存会保留原配置文件中未编辑的字段，运行时账号池等内部状态不会写入配置文件。原文件无法读取或不是有效 JSON 对象时，保存失败并保留原文件。
 
-可在“配置管理 → 日志设置 → Kiro 请求追踪”启用 `KIRO_REQUEST_TRACE`（默认关闭）。点击“保存配置”后自动重载；将日志级别设为 `info` 或 `debug` 后，可在“实时日志”中查看后续请求的 `[Kiro Trace]`。
+在“配置管理 → Kiro 性能与流式设置”可调整工具流式模式、Sidecar 连接超时重试次数、首事件超时、流空闲超时和请求追踪。页面以秒显示两项超时，支持三位小数，保存时转换为毫秒。点击“恢复默认”只重置当前字段，点击“保存配置”后自动重载并应用到后续请求。节点单独设置的同名配置优先。
+
+工具流式模式控制客户端何时收到工具参数，不调整模型、提示词或推理档位。使用 CreateResponse 时，两种模式都按上游顺序输出工具、正文和思考，避免把工具前后的思考合并到同一个签名下。等待工具结束期间的后续内容受队列大小和事件数限制。若上游只在结尾一次性返回参数，切换模式对首段输出的帮助有限。客户端应等到工具调用正常结束且参数校验通过后再执行，断流时丢弃未完成的调用。
+
+开启“Kiro 请求追踪”（`KIRO_REQUEST_TRACE`，默认关闭）并将日志级别设为 `info` 或 `debug` 后，可在“实时日志”中查看后续请求的 `[Kiro Trace]`。排查工具参数延迟时，在同一条 `[Kiro Tool Trace]` 中对照 `firstArgsMs` 和 `firstWriteMs`，确认上游首段参数到达后等待了多久才写给客户端。
 
 `[Kiro Trace]` 的 `featureConfig` 区分首次查询或已过期（`miss`）、共享查询（`pending`）、命中（`hit`）、提前更新（`refresh`）、失败退避（`backoff`）和独立字段被拒（`rejected`）。`featureCheckMs` 计量检查缓存和启动探测的同步开销，`queueMs` 计量排队耗时，`dispatchMs` 是开始向上游发送生成请求时距请求起点的时间。实际发起的探测完成后另记 `[Kiro Feature]`，用 `requestId` 和 `attempt` 关联发起请求。它的 `durationMs` 可以和生成重叠，无法直接加到首字耗时上。
 
@@ -97,8 +101,8 @@
 | `KIRO_MAX_FRAME_BYTES` | 33554432 | 解码器的单帧资源预算，不是对上游服务允许大小的承诺。 |
 | `KIRO_MAX_TOOL_ARGUMENT_BYTES` | 4194304 | 单次响应累计工具参数的存储预算。 |
 | `KIRO_TOOL_STREAM_MODE` | validated | `validated` 完整校验后输出；`incremental` 为受支持的可信普通实时流逐段输出原生工具参数。缺失或非法值回退 validated；账号配置不能绕过协议资格、非流式和显式缓冲限制。在请求开始时冻结选择；切回 validated 只影响后续请求。 |
-| `KIRO_MAX_TOOL_STREAM_QUEUE_BYTES` | 4194304 | incremental 调度暂存的正文、思考与工具身份元数据预算；工具参数本体另计入 `KIRO_MAX_TOOL_ARGUMENT_BYTES`，队列不复制参数。超限明确失败并释放队列。 |
-| `KIRO_MAX_TOOL_STREAM_QUEUE_EVENTS` | 4096 | incremental 待发内容事件与工具引用数量上限，防止小片段和空内容绕过字节预算。 |
+| `KIRO_MAX_TOOL_STREAM_QUEUE_BYTES` | 4194304 | CreateResponse 两种模式及旧协议增量模式暂存的正文、思考与工具身份元数据预算。工具参数另计入 `KIRO_MAX_TOOL_ARGUMENT_BYTES`，队列不复制参数。超限明确失败并释放队列。 |
+| `KIRO_MAX_TOOL_STREAM_QUEUE_EVENTS` | 4096 | 上述队列中待发内容事件与工具引用的数量上限，防止小片段和空内容绕过字节预算。 |
 | `KIRO_MAX_TOOL_CALLS` | 1024 | 单次响应最大工具调用数量。 |
 | `KIRO_REQUIRE_STOP_REASON` | false | 严格检查终止 metadata。旧端点可能没有该字段，先观察真实流再开启；明确异常/残帧在关闭时也会失败。 |
 | `KIRO_MAX_PAYLOAD_BYTES` | 10485760 | 最终上游 JSON 的应用层字节预算；需按实际端点验证后调整。超限返回 413，不标记凭证不健康。 |

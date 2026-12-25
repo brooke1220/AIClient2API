@@ -139,6 +139,109 @@ test.each([
     expect(JSON.parse(adapter.mock.lastCall[0].data).reasoning).toEqual(reasoning);
 });
 
+test.each(['before', 'after'])('Grok tool streaming preserves follow-up context with text %s the call', async position => {
+    const item = { id: 'fc_1', type: 'function_call', call_id: 'call_read', name: 'Read', arguments: '' };
+    const prose = event('response.output_text.delta', { delta: 'Reading' });
+    const replay = async mode => {
+        const { value, adapter } = backend(
+            event('response.reasoning_text.delta', { delta: 'plan' }),
+            event('response.output_item.done', { item: { type: 'reasoning', encrypted_content: '{"reasoningText":{"signature":"mock"}}' } }),
+            ...(position === 'before' ? [prose] : []),
+            event('response.output_item.added', { item }),
+            event('response.function_call_arguments.delta', { item_id: item.id, delta: '{"path":' }),
+            event('response.function_call_arguments.delta', { item_id: item.id, delta: '"项目.txt"}' }),
+            event('response.function_call_arguments.done', { item_id: item.id, arguments: '{"path":"项目.txt"}' }),
+            ...(position === 'after' ? [prose] : []),
+            completed);
+        value.config.KIRO_TOOL_STREAM_MODE = mode;
+        const body = {
+            system: 'Use the project files.', thinking: { type: 'adaptive' }, output_config: { effort: 'xhigh' },
+            messages: [{ role: 'user', content: 'Read the file' }],
+            tools: [{ name: 'Read', description: 'Read file', input_schema: { type: 'object' } }]
+        };
+        const run = messages => collect(value.generateContentStream('grok-4.7', { ...body, messages },
+            { kiroTiming: { toolGate: true, startedAt: performance.now() } }));
+        const events = await run(body.messages);
+        const text = events.map(e => e.delta?.text).join('');
+        const thinking = events.map(e => e.delta?.thinking).join('');
+        const signature = events.map(e => e.delta?.signature).join('');
+        expect({ text, thinking, signature }).toEqual({ text: 'Reading', thinking: 'plan', signature: 'mock' });
+        const fragments = events.filter(e => e.delta?.type === 'input_json_delta').map(e => e.delta.partial_json);
+        expect(fragments).toHaveLength(mode === 'incremental' ? 2 : 1);
+        const input = JSON.parse(fragments.join(''));
+        expect(input).toEqual({ path: '项目.txt' });
+        expect(events.at(-2).delta.stop_reason).toBe('tool_use');
+        const blocks = { thinking: { thinking, signature }, text: { text }, tool_use: { input } };
+        const content = events.filter(e => e.content_block).map(({ content_block: block }) => ({ ...block, ...blocks[block.type] }));
+        expect(content.map(block => block.type)).toEqual(position === 'before'
+            ? ['thinking', 'text', 'tool_use'] : ['thinking', 'tool_use', 'text']);
+        const tool = content.find(block => block.type === 'tool_use');
+        adapter.mockImplementationOnce(async config => ({ status: 200, config, headers: { 'content-type': 'text/event-stream' },
+            data: Readable.from([sse(event('response.output_text.delta', { delta: '已读取' }), completed)]) }));
+        const reply = await run([...body.messages, { role: 'assistant', content },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: tool.id, content: 'file contents' }] }]);
+        expect(reply.map(e => e.delta?.text).join('')).toBe('已读取');
+        expect(reply.at(-2).delta.stop_reason).toBe('end_turn');
+        const requests = adapter.mock.calls.map(([config]) => JSON.parse(config.data));
+        expect(requests[0]).toMatchObject({ model: 'grok-4.7', reasoning: { effort: 'xhigh' } });
+        expect(requests[1].input).toEqual(expect.arrayContaining([
+            { type: 'reasoning', summary: [], encrypted_content: JSON.stringify({ reasoningText: { text: thinking, signature } }) },
+            { role: 'assistant', content: text },
+            { type: 'function_call', call_id: item.call_id, name: item.name, arguments: JSON.stringify(input) },
+            { type: 'function_call_output', call_id: item.call_id, output: 'file contents' }
+        ]));
+        return { requests, tool, usage: events.at(-2).usage };
+    };
+    expect(await replay('incremental')).toEqual(await replay('validated'));
+});
+
+test.each(['validated', 'incremental'])('%s keeps the signature on the reasoning after the Grok tool call', async mode => {
+    const item = { id: 'fc_1', type: 'function_call', call_id: 'call_read', name: 'Read', arguments: '' };
+    const { value, adapter } = backend(
+        event('response.reasoning_text.delta', { delta: 'before' }),
+        event('response.output_item.done', { item: { type: 'reasoning' } }),
+        event('response.output_item.added', { item }),
+        event('response.function_call_arguments.delta', { item_id: item.id, delta: '{"path":"inventory.json"}' }),
+        event('response.function_call_arguments.done', { item_id: item.id, arguments: '{"path":"inventory.json"}' }),
+        event('response.output_item.done', { item: { ...item, arguments: '{"path":"inventory.json"}' } }),
+        event('response.reasoning_text.delta', { delta: 'after' }),
+        event('response.output_item.done', { item: { type: 'reasoning', encrypted_content: '{"reasoningText":{"signature":"mock"}}' } }),
+        completed);
+    value.config.KIRO_TOOL_STREAM_MODE = mode;
+    const body = { messages: [{ role: 'user', content: 'Read the file' }] };
+    const events = await collect(value.generateContentStream('grok-4.7', body, { kiroTiming: { toolGate: true } }));
+    const content = events.filter(e => e.content_block).map(e => ({ ...e.content_block }));
+    for (const { index, delta } of events) {
+        if (delta?.type === 'thinking_delta') content[index].thinking += delta.thinking;
+        if (delta?.type === 'signature_delta') content[index].signature = delta.signature;
+        if (delta?.type === 'input_json_delta') content[index].input = JSON.parse(delta.partial_json);
+    }
+    expect(content).toEqual([
+        { type: 'thinking', thinking: 'before' },
+        { type: 'tool_use', name: 'Read', id: 'call_read', input: { path: 'inventory.json' } },
+        { type: 'thinking', thinking: 'after', signature: 'mock' }
+    ]);
+    await value.generateContent('grok-4.7', { messages: [...body.messages, { role: 'assistant', content },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: item.call_id, content: 'rows' }] }] });
+    const history = JSON.parse(adapter.mock.lastCall[0].data).input;
+    expect(history.filter(block => block.type === 'reasoning')).toEqual([
+        { type: 'reasoning', summary: [], encrypted_content: '{"reasoningText":{"text":"after","signature":"mock"}}' }
+    ]);
+});
+
+test('validated does not release a queued tool if CreateResponse later refuses the response', async () => {
+    const item = { id: 'fc_1', type: 'function_call', call_id: 'call_read', name: 'Read', arguments: '' };
+    const { value } = backend(
+        event('response.output_item.added', { item }),
+        event('response.function_call_arguments.done', { item_id: item.id, arguments: '{"path":"inventory.json"}' }),
+        event('response.output_text.delta', { delta: 'queued' }),
+        event('response.incomplete', { response: { incomplete_details: { reason: 'content_filter' } } }));
+    const events = await collect(value.generateContentStream('grok-4.7', { messages: [{ role: 'user', content: 'read' }] }));
+    expect(events.filter(e => e.content_block).map(e => e.content_block.type)).toEqual(['text']);
+    expect(events.map(e => e.delta?.text).join('')).toBe('queued');
+    expect(events.at(-2).delta.stop_reason).toBe('refusal');
+});
+
 test('CreateResponse keeps Grok 4.7 as the exact upstream model ID', async () => {
     const { value, adapter } = backend(event('response.output_text.delta', { delta: 'ok' }), completed);
     await value.generateContent('grok-4.7', {
