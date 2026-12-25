@@ -103,3 +103,57 @@ describe('Kiro Claude effort mapping preserves every supported request source', 
         expect(fields({ type: 'disabled' }, null, null, 'grok-4.7')).toEqual({ reasoning: { effort: 'none' } });
     });
 });
+
+describe('discovered Kiro model request schemas', () => {
+    const modelInfo = {
+        effortSchemaPath: 'output_config',
+        effortLevels: ['low', 'medium', 'high'],
+        defaultEffortLevel: 'high',
+        thinkingToggleable: true
+    };
+
+    const dynamicFields = (thinking, outputConfig = null, reasoningEffort = null, options = {}) =>
+        buildKiroAdditionalModelRequestFields('newly-discovered-model', thinking, outputConfig, reasoningEffort,
+            { ...options, modelInfo });
+
+    test('uses the discovered default and native toggle for adaptive thinking', () => {
+        expect(dynamicFields({ type: 'adaptive' })).toEqual({
+            output_config: { effort: 'high' }, thinking: { type: 'adaptive' }
+        });
+    });
+
+    test('steps down to the nearest discovered effort level', () => {
+        expect(dynamicFields({ type: 'adaptive', effort: 'max' })).toEqual({
+            output_config: { effort: 'high' }, thinking: { type: 'adaptive' }
+        });
+    });
+
+    test('keeps disabled thinking independent of an embedded effort value', () => {
+        expect(dynamicFields({ type: 'disabled', effort: 'high' })).toEqual({ thinking: { type: 'disabled' } });
+    });
+
+    test('caps an explicit high effort while thinking is disabled', () => {
+        expect(dynamicFields({ type: 'disabled' }, { effort: 'max' })).toEqual({
+            output_config: { effort: 'high' }, thinking: { type: 'disabled' }
+        });
+    });
+
+    test('uses the Responses reasoning schema path for CreateResponse requests', () => {
+        expect(dynamicFields({ type: 'adaptive', effort: 'medium' }, null, null, { createResponse: true })).toEqual({
+            reasoning: { effort: 'medium' }, thinking: { type: 'adaptive' }
+        });
+    });
+
+    test('does not emit an extension without an effort request or thinking mode', () => {
+        expect(dynamicFields(null)).toBeUndefined();
+    });
+
+    test('rejects malformed model metadata and unknown schema paths', () => {
+        expect(buildKiroAdditionalModelRequestFields('new-model', { type: 'adaptive' }, null, null, {
+            modelInfo: { effortSchemaPath: 'unexpected', effortLevels: ['high'] }
+        })).toBeUndefined();
+        expect(buildKiroAdditionalModelRequestFields('new-model', { type: 'adaptive' }, null, null, {
+            modelInfo: { effortSchemaPath: 'reasoning', effortLevels: [] }
+        })).toBeUndefined();
+    });
+});

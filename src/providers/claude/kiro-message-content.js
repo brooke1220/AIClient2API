@@ -14,6 +14,14 @@ const IMAGE_FORMATS = new Map([
     ['image/gif', 'gif'], ['image/webp', 'webp']
 ]);
 
+const DOCUMENT_FORMATS = new Map([
+    ['application/pdf', 'pdf'], ['text/csv', 'csv'], ['application/msword', 'doc'],
+    ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
+    ['application/vnd.ms-excel', 'xls'],
+    ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx'],
+    ['text/html', 'html'], ['text/plain', 'txt'], ['text/markdown', 'md']
+]);
+
 function convertImage(block) {
     let mediaType;
     let data;
@@ -34,12 +42,34 @@ function convertImage(block) {
     return { image: { format, source: { bytes: data } } };
 }
 
+function convertDocument(block, index) {
+    const source = block.source;
+    if (source?.type !== 'base64') return { reason: 'only base64 document sources are supported' };
+    const format = typeof source.media_type === 'string' && DOCUMENT_FORMATS.get(source.media_type.toLowerCase());
+    if (!format) return { reason: 'missing or unsupported document media type' };
+    if (typeof source.data !== 'string' || !source.data || !/^[A-Za-z0-9+/]*={0,2}$/.test(source.data) || source.data.length % 4 === 1) {
+        return { reason: 'missing or invalid document data' };
+    }
+    const bytes = Buffer.from(source.data, 'base64');
+    const canonical = bytes.toString('base64');
+    if (!bytes.length || canonical.replace(/=+$/u, '') !== source.data.replace(/=+$/u, '')) {
+        return { reason: 'missing or invalid document data' };
+    }
+
+    let name = typeof block.title === 'string' ? block.title : '';
+    name = name.replace(/\\/gu, '/').split('/').at(-1).replace(/[\u0000-\u001f\u007f]/gu, ' ').trim();
+    const suffix = `.${format}`;
+    if (name.toLowerCase().endsWith(suffix)) name = name.slice(0, -suffix.length);
+    name = Array.from(name).slice(0, 128).join('').trim() || `attachment-${index + 1}`;
+    return { document: { name, format, source: { bytes: canonical } } };
+}
+
 function appendNote(text, note) {
     return text ? `${text}\n${note}` : note;
 }
 
 function extractContent(content, { keepImages, imageOffset = 0, inToolResult = false, toolUseId } = {}) {
-    const result = { text: '', images: [], toolResults: [], imageCount: 0, omittedImageCount: 0, unsupportedImageCount: 0 };
+    const result = { text: '', images: [], documents: [], toolResults: [], imageCount: 0, omittedImageCount: 0, unsupportedImageCount: 0 };
     const seenToolIds = new Set();
     const attachedNumbers = [];
     const unsupportedReasons = new Set();
@@ -49,6 +79,9 @@ function extractContent(content, { keepImages, imageOffset = 0, inToolResult = f
     let directImageCount = 0;
     let directOmittedCount = 0;
     let directUnsupportedCount = 0;
+    let directDocumentCount = 0;
+    let directUnsupportedDocumentCount = 0;
+    const attachedDocumentNumbers = [];
     const blocks = Array.isArray(content) ? content : content == null ? [] : [content];
 
     for (const block of blocks) {
@@ -73,6 +106,17 @@ function extractContent(content, { keepImages, imageOffset = 0, inToolResult = f
                 result.unsupportedImageCount++;
                 unsupportedReasons.add(converted.reason);
             }
+        } else if (block?.type === 'document') {
+            directDocumentCount++;
+            const converted = convertDocument(block, result.documents.length);
+            if (converted.document) {
+                result.documents.push(converted.document);
+                attachedDocumentNumbers.push(result.documents.length);
+            } else {
+                directUnsupportedDocumentCount++;
+                unsupportedReasons.add(converted.reason);
+                if (!inToolResult) unsupportedKinds.push('document');
+            }
         } else if (block?.type === 'tool_result' && !inToolResult) {
             // Keep the existing first-result-wins policy, before extracting images:
             // a duplicate result must not leave orphan images on the user message.
@@ -94,6 +138,7 @@ function extractContent(content, { keepImages, imageOffset = 0, inToolResult = f
                 toolUseId: block.tool_use_id
             });
             result.images.push(...toolContent.images);
+            result.documents.push(...toolContent.documents);
             result.imageCount += toolContent.imageCount;
             result.omittedImageCount += toolContent.omittedImageCount;
             result.unsupportedImageCount += toolContent.unsupportedImageCount;
@@ -112,6 +157,12 @@ function extractContent(content, { keepImages, imageOffset = 0, inToolResult = f
         if (directOmittedCount) details.push(`${directOmittedCount} omitted from older conversation history`);
         if (directUnsupportedCount) details.push(`${directUnsupportedCount} not forwarded (${[...unsupportedReasons].join('; ')})`);
         result.text = appendNote(result.text, `[Tool ${toolUseId} returned ${directImageCount} image(s): ${details.join('; ')}.]`);
+    }
+    if (inToolResult && directDocumentCount > 0) {
+        const details = [];
+        if (attachedDocumentNumbers.length) details.push(`${attachedDocumentNumbers.length} attached to this message as document(s) ${attachedDocumentNumbers.join(', ')}`);
+        if (directUnsupportedDocumentCount) details.push(`${directUnsupportedDocumentCount} not forwarded (${[...unsupportedReasons].join('; ')})`);
+        result.text = appendNote(result.text, `[Tool ${toolUseId} returned ${directDocumentCount} document(s): ${details.join('; ')}.]`);
     } else if (!inToolResult) {
         if (directOmittedCount) result.text = appendNote(result.text, `[此消息包含 ${directOmittedCount} 张图片，已在历史记录中省略]`);
         if (directUnsupportedCount) result.text = appendNote(result.text, `[${directUnsupportedCount} image(s) not forwarded: ${[...unsupportedReasons].join('; ')}.]`);

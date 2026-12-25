@@ -8,7 +8,11 @@ import { guardKiroPayload } from '../src/providers/claude/kiro-request-guards.js
 import { model, service, text, collect } from './helpers/kiro-safety-fixtures.js';
 
 const DATA = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADUlEQVQImWP4////fwAJ+wP9CNHoHgAAAABJRU5ErkJggg==';
+const FILE_DATA = 'SGVsbG8=';
 const image = (data = DATA, media_type = 'image/png') => ({ type: 'image', source: { type: 'base64', media_type, data } });
+const document = (data = FILE_DATA, media_type = 'text/markdown', title = 'notes.md') => ({
+    type: 'document', title, source: { type: 'base64', media_type, data }
+});
 const toolResult = (content, options = {}) => ({ type: 'tool_result', tool_use_id: 'toolu_capture', content, ...options });
 const kiroImage = (data = DATA, format = 'png') => ({ format, source: { bytes: data } });
 const tools = [{ name: 'capture', description: 'Capture the screen', input_schema: { type: 'object', properties: {} } }];
@@ -45,6 +49,28 @@ describe('shared Kiro user-content conversion', () => {
     });
     test.each([['image/png', 'png'], ['image/jpeg', 'jpeg'], ['image/jpg', 'jpeg'], ['image/gif', 'gif'], ['image/webp', 'webp']])('%s normalizes to %s', (mime, format) => {
         expect(convertKiroUserContent([image(DATA, mime)]).images).toEqual([kiroImage(DATA, format)]);
+    });
+    test.each([
+        ['application/pdf', 'pdf'], ['text/csv', 'csv'], ['application/msword', 'doc'],
+        ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
+        ['application/vnd.ms-excel', 'xls'],
+        ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'xlsx'],
+        ['text/html', 'html'], ['text/plain', 'txt'], ['text/markdown', 'md']
+    ])('%s normalizes to a Kiro %s document', (mime, format) => {
+        const converted = convertKiroUserContent([document(FILE_DATA, mime, `folder/notes.${format}`)]);
+        expect(converted.documents).toEqual([{ name: 'notes', format, source: { bytes: FILE_DATA } }]);
+        expect(converted.text).toBe('');
+    });
+    test.each([
+        document('', 'text/plain'),
+        document('not-valid-base64!', 'text/plain'),
+        { type: 'document', title: 'remote.pdf', source: { type: 'url', url: 'https://example.invalid/file.pdf', media_type: 'application/pdf' } },
+        document(FILE_DATA, 'application/octet-stream')
+    ])('unsupported document %p is explicitly reported without copying file data to text', value => {
+        const converted = convertKiroUserContent([value]);
+        expect(converted.documents).toEqual([]);
+        expect(converted.text).toContain('document');
+        expect(converted.text).not.toContain(FILE_DATA);
     });
     test.each([`data:image/png;base64,${DATA}`, { url: `data:image/png;base64,${DATA}` }])('OpenAI image_url %p uses the same extraction path', image_url => {
         expect(convertKiroUserContent([{ type: 'image_url', image_url }]).images).toEqual([kiroImage()]);
@@ -114,8 +140,8 @@ describe('shared Kiro user-content conversion', () => {
     });
     test('unknown content is acknowledged without dumping binary data into text', () => {
         const converted = convertKiroUserContent([toolResult([{ type: 'document', source: { data: DATA } }, { type: 'custom_binary', data: DATA }])]);
-        expect(converted.toolResults[0].content[0].text).toContain('"document" was not forwarded');
         expect(converted.toolResults[0].content[0].text).toContain('"custom_binary" was not forwarded');
+        expect(converted.toolResults[0].content[0].text).toContain('only base64 document sources are supported');
         expect(converted.toolResults[0].content[0].text).not.toContain(DATA);
     });
     test.each([
@@ -141,9 +167,11 @@ describe('shared Kiro user-content conversion', () => {
         expect(converted.imageCount).toBe(1);
     });
     test('conversion accepts deeply frozen caller data without mutation', () => {
-        const content = freezeDeep([image(), toolResult([{ type: 'text', text: 'done' }, image()])]);
+        const content = freezeDeep([image(), document(), toolResult([{ type: 'text', text: 'done' }, image(), document(FILE_DATA, 'text/plain')])]);
         const before = JSON.stringify(content);
-        expect(convertKiroUserContent(content).images).toHaveLength(2);
+        const converted = convertKiroUserContent(content);
+        expect(converted.images).toHaveLength(2);
+        expect(converted.documents).toHaveLength(2);
         expect(JSON.stringify(content)).toBe(before);
     });
 });
@@ -207,6 +235,30 @@ describe('actual Kiro request-builder regression coverage', () => {
         const payload = await backend().buildCodewhispererRequest(messages, model, tools);
         expect(payload.conversationState.history.filter(entry => entry.userInputMessage).map(entry => entry.userInputMessage.images)).toEqual([[kiroImage()], [kiroImage()]]);
         expect(resultUser(payload).images).toEqual([kiroImage()]);
+    });
+    test('documents survive current, historical and tool-result conversion', async () => {
+        const messages = [
+            { role: 'user', content: [document(FILE_DATA, 'text/plain', 'first.txt')] },
+            { role: 'assistant', content: 'read it' },
+            { role: 'user', content: [document('V29ybGQ=', 'application/pdf', 'second.pdf')] }
+        ];
+        const payload = await backend().buildCodewhispererRequest(messages, model, tools);
+        expect(payload.conversationState.history[0].userInputMessage.documents).toEqual([
+            { name: 'first', format: 'txt', source: { bytes: FILE_DATA } }
+        ]);
+        expect(payload.conversationState.currentMessage.userInputMessage.documents).toEqual([
+            { name: 'second', format: 'pdf', source: { bytes: 'V29ybGQ=' } }
+        ]);
+
+        const withToolResult = await backend().buildCodewhispererRequest([
+            { role: 'user', content: 'read the file' }, toolUse(),
+            { role: 'user', content: [toolResult([document(FILE_DATA, 'text/plain', 'tool-output.txt')])] }
+        ], model, tools);
+        expect(withToolResult.conversationState.currentMessage.userInputMessage.documents).toEqual([
+            { name: 'tool-output', format: 'txt', source: { bytes: FILE_DATA } }
+        ]);
+        expect(withToolResult.conversationState.currentMessage.userInputMessage.userInputMessageContext.toolResults[0].content[0].text)
+            .toContain('document(s) 1');
     });
     test('image distance is measured after empty-message filtering and same-role merging', async () => {
         const messages = [{ role: 'user', content: [image()] }, { role: 'user', content: 'same turn' }, { role: 'assistant', content: '' }, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'latest' }];

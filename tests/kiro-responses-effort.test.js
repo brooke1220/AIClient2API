@@ -25,6 +25,21 @@ async function send(body, stream = false, provider = 'claude-kiro-oauth') {
     return backend._requestWithBuilderEndpointRouting.mock.calls[0][1];
 }
 
+async function sendWithDiscoveredSchema(body) {
+    const converted = convert(body);
+    const backend = service(undefined, { KIRO_DYNAMIC_MODELS: true });
+    backend.buildCodewhispererRequest = KiroApiService.prototype.buildCodewhispererRequest;
+    backend.axiosInstance = { request: jest.fn(async () => ({ data: { models: [{
+        modelId: converted.model,
+        additionalModelRequestFieldsSchema: { properties: {
+            output_config: { properties: { effort: { type: 'string', enum: ['low', 'medium', 'high'], default: 'medium' } } },
+            thinking: { properties: { type: { enum: ['adaptive', 'disabled'] } } }
+        } }
+    }] } })) };
+    await collect(backend.generateContentStream(converted.model, converted));
+    return backend._requestWithBuilderEndpointRouting.mock.calls[0][1];
+}
+
 beforeEach(() => jest.clearAllMocks());
 
 describe.each([false, true])('Responses effort through protocol dispatch and Kiro generation (stream=%s)', stream => {
@@ -69,6 +84,13 @@ describe.each([false, true])('Responses effort through protocol dispatch and Kir
 });
 
 describe('Responses effort conversion boundaries', () => {
+    test('a discovered model schema controls the outgoing effort fields', async () => {
+        const payload = await sendWithDiscoveredSchema(request('unlisted-model', 'high'));
+        expect(payload.additionalModelRequestFields).toEqual({
+            output_config: { effort: 'high' }, thinking: { type: 'adaptive' }
+        });
+    });
+
     test('normalizes effort for a named Kiro provider without mutating the source', async () => {
         const body = Object.freeze({
             ...request('claude-opus-4-7', ' HIGH '),

@@ -131,6 +131,20 @@ describe('deterministic Kiro prefix accounting', () => {
             captureKiroCacheSources([{ wire, content: parts }], { messages: [{ content: parts }] }), config);
         expect(unmapped).toMatchObject({ breakpoints: [], reason: 'unmapped_breakpoint' });
     });
+    test('document bytes participate in prompt-cache identity', () => {
+        const fileProfile = bytes => {
+            const documentBlock = { type: 'document', title: 'notes.txt', cache_control: cc(),
+                source: { type: 'base64', media_type: 'text/plain', data: bytes } };
+            const parts = [block('summarize'), documentBlock];
+            const wire = { modelId: model, origin: 'IDE', content: 'summarize',
+                documents: [{ name: 'notes', format: 'txt', source: { bytes } }] };
+            return buildKiroCacheProfile({ conversationState: { conversationId: 'same', currentMessage: { userInputMessage: wire } } },
+                captureKiroCacheSources([{ wire, content: parts }], { messages: [{ content: parts }] }), config, value => value.length);
+        };
+        meter.prepare(fileProfile('SGVsbG8='), 'same').commit();
+        expect(meter.prepare(fileProfile('SGVsbG8='), 'same').read).toBeGreaterThan(0);
+        expect(meter.prepare(fileProfile('V29ybGQ='), 'same').read).toBe(0);
+    });
     const build = parts => {
         const wire = { modelId: model, origin: 'IDE', content: parts.map(part => part.text).join('') };
         return buildKiroCacheProfile({ conversationState: { conversationId: 'memo', currentMessage: { userInputMessage: wire } } },

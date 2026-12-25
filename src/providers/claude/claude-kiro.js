@@ -1,6 +1,7 @@
 import { buildCreateResponseReasoningItems, buildKiroCreateResponseBody, isCreateResponseInstructionsDisabled,
     KiroCreateResponseStream, placeCreateResponseInstructionsInInput } from './kiro-create-response.js';
 import { KiroModelCache, kiroModelCapabilityScope } from './kiro-model-cache.js';
+import { parseKiroModelCapabilities } from './kiro-model-capabilities.js';
 import { readKiroTokenUsage, readKiroMetering, readKiroRefusalDetails, isKiroReasoningExtraction, kiroRefusalLogCategory } from './kiro-response-metadata.js';
 import { applyKiroErrorPolicy, kiroErrorReason, kiroThrottleLogDetail } from './kiro-error-policy.js';
 import { normalizeKiroImages } from './kiro-images.js';
@@ -1669,7 +1670,8 @@ async saveCredentialsToFile(filePath, newData) {
         let systemPrompt = appendKiroPromptAdditions(flattenKiroSystemPrompt(inSystemPrompt), [getKiroIdentityPrompt(this.config)]);
         const codewhispererModel = resolveKiroModel(model, this.config);
         const additionalModelRequestFields = buildKiroAdditionalModelRequestFields(
-            codewhispererModel, thinking, outputConfig, reasoningEffort, { createResponse }
+            codewhispererModel, thinking, outputConfig, reasoningEffort,
+            { createResponse, modelInfo: requestOptions.kiroModelInfo }
         );
 
         const processedMessages = messages.map(message => ({
@@ -1846,13 +1848,17 @@ async saveCredentialsToFile(filePath, newData) {
                     userInputMessage: {
                         content: systemPrompt
                             ? (firstUserText ? `${systemPrompt}\n\n${firstUserText}` : systemPrompt)
-                            : (firstUserText || (createResponse ? '' : (firstUserPayload.images.length ? 'Image provided.' : 'Continue'))),
+                            : (firstUserText || (createResponse ? '' : (firstUserPayload.images.length ? 'Image provided.'
+                                : firstUserPayload.documents.length ? 'Document provided.' : 'Continue'))),
                         modelId: codewhispererModel,
                         origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR,
                     }
                 };
                 if (firstUserPayload.images.length > 0) {
                     firstHistoryMsg.userInputMessage.images = firstUserPayload.images;
+                }
+                if (firstUserPayload.documents.length > 0) {
+                    firstHistoryMsg.userInputMessage.documents = firstUserPayload.documents;
                 }
                 history.push(firstHistoryMsg);
                 rememberCacheSource(firstHistoryMsg.userInputMessage, processedMessages[0].content, true);
@@ -1886,6 +1892,7 @@ async saveCredentialsToFile(filePath, newData) {
                     origin: KIRO_CONSTANTS.ORIGIN_AI_EDITOR
                 };
                 if (payload.images.length > 0) userInputMessage.images = payload.images;
+                if (payload.documents.length > 0) userInputMessage.documents = payload.documents;
                 if (toolResults.length > 0) userInputMessage.userInputMessageContext = { toolResults };
                 if (payload.omittedImageCount > 0 || payload.unsupportedImageCount > 0) {
                     logger.info(`[Kiro] History images: ${payload.images.length} kept, ${payload.omittedImageCount} omitted, ${payload.unsupportedImageCount} unsupported (distance from end: ${distanceFromEnd})`);
@@ -1898,6 +1905,8 @@ async saveCredentialsToFile(filePath, newData) {
                         userInputMessage.content = 'Tool results provided.';
                     } else if (userInputMessage.images && userInputMessage.images.length > 0) {
                         userInputMessage.content = 'Image provided.';
+                    } else if (userInputMessage.documents && userInputMessage.documents.length > 0) {
+                        userInputMessage.content = 'Document provided.';
                     } else {
                         continue;
                     }
@@ -1951,6 +1960,7 @@ async saveCredentialsToFile(filePath, newData) {
         let currentContent = '';
         let currentToolResults = [];
         let currentImages = [];
+        let currentDocuments = [];
 
         // 如果最后一条消息是 assistant，需要将其加入 history，然后创建一个 user 类型的 currentMessage
         // 因为 CodeWhisperer API 的 currentMessage 必须是 userInputMessage 类型
@@ -2007,11 +2017,12 @@ async saveCredentialsToFile(filePath, newData) {
             currentContent = payload.text;
             currentToolResults = payload.toolResults;
             currentImages = payload.images;
+            currentDocuments = payload.documents;
 
             // Kiro API 要求 content 非空，即使本轮只有工具结果或图片。
-            if (!currentContent.trim() && (!createResponse || (!currentToolResults.length && !currentImages.length))) {
+            if (!currentContent.trim() && (!createResponse || (!currentToolResults.length && !currentImages.length && !currentDocuments.length))) {
                 currentContent = currentToolResults.length > 0 ? 'Tool results provided.'
-                    : currentImages.length > 0 ? 'Image provided.' : 'Continue';
+                    : currentImages.length > 0 ? 'Image provided.' : currentDocuments.length > 0 ? 'Document provided.' : 'Continue';
             }
 
             if (prependSystemToCurrentMessage) {
@@ -2064,6 +2075,9 @@ async saveCredentialsToFile(filePath, newData) {
         // 只有当 images 非空时才添加
         if (currentImages && currentImages.length > 0) {
             userInputMessage.images = currentImages;
+        }
+        if (currentDocuments && currentDocuments.length > 0) {
+            userInputMessage.documents = currentDocuments;
         }
 
         // 构建 userInputMessageContext，只包含非空字段
@@ -3282,6 +3296,7 @@ async saveCredentialsToFile(filePath, newData) {
         const capabilities = this.config.KIRO_DYNAMIC_MODELS === true ? await this.listModels(options) : null;
         const modelsFinishedAt = performance.now();
         const modelInfo = capabilities?.models.find(item => item.name === finalModel || item.name === model);
+        if (modelInfo) options.kiroModelInfo = modelInfo;
         const outputLimit = modelInfo?.tokenLimits?.maxOutputTokens;
         if (Number.isFinite(outputLimit) && requestBody.max_tokens > outputLimit) {
             const error = new Error('max_tokens exceeds the discovered model output limit');
@@ -4356,12 +4371,11 @@ async saveCredentialsToFile(filePath, newData) {
                     for (const model of response.data?.models || []) {
                         const name = model.modelId || model.id || model.name;
                         if (typeof name === 'string' && name) {
-                            const entry = { name, modelId: name };
+                            const entry = { name, modelId: name, ...parseKiroModelCapabilities(model) };
                             for (const field of ['modelName', 'description']) {
                                 if (typeof model[field] === 'string') entry[field] = model[field].slice(0, 4096);
                             }
                             if (Array.isArray(model.supportedInputTypes)) entry.supportedInputTypes = model.supportedInputTypes.filter(value => typeof value === 'string').slice(0, 32);
-                            if (Number.isFinite(model.rateMultiplier)) entry.rateMultiplier = model.rateMultiplier;
                             if (model.tokenLimits) {
                                 entry.tokenLimits = {};
                                 for (const field of ['maxInputTokens', 'maxOutputTokens']) {

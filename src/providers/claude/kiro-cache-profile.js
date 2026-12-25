@@ -75,7 +75,7 @@ function sourceTextParts(content) {
 
 // Read the final Responses wire in order. The original turns locate declarations
 // only. They cannot supply content that was dropped or rewritten on the way out.
-function visitResponseInput(payload, sources, { addText, addImages, atomic, markHistory }) {
+function visitResponseInput(payload, sources, { addText, addImages, addFiles, atomic, markHistory }) {
     const { turns, prefixLength = 0 } = sources;
     if (payload.instructions) {
         addText('instructions', payload.instructions, { content: sources.system });
@@ -102,6 +102,7 @@ function visitResponseInput(payload, sources, { addText, addImages, atomic, mark
                 const text = item.content.find(block => block.type === 'input_text')?.text || '';
                 addText(item.role, text, turn);
                 addImages(item.content.filter(block => block.type === 'input_image'), parts);
+                addFiles(item.content.filter(block => block.type === 'input_file'), parts);
             } else {
                 addText(item.role, item.content, turn);
             }
@@ -218,6 +219,14 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
         }
         if (imageParts.length !== images.length && imageParts.some(part => part.cache_control !== undefined)) unmapped = true;
     };
+    const addFiles = (files, parts) => {
+        const documentParts = parts.filter(part => part?.type === 'document');
+        for (let i = 0; i < files.length; i++) {
+            const control = documentParts.length === files.length ? documentParts[i]?.cache_control : undefined;
+            atomic('file', files[i], control);
+        }
+        if (documentParts.length !== files.length && documentParts.some(part => part.cache_control !== undefined)) unmapped = true;
+    };
 
     const wireTools = responses ? payload.tools || [] : current.userInputMessageContext?.tools || [];
     // A filtered placeholder must not transfer its mark to the next tool.
@@ -230,7 +239,7 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
         atomic('tool', spec, source?.cache_control);
     }
     markHistory();
-    if (responses) visitResponseInput(payload, sourceInfo, { addText, addImages, atomic, markHistory });
+    if (responses) visitResponseInput(payload, sourceInfo, { addText, addImages, addFiles, atomic, markHistory });
     const entries = responses ? [] : [...(state.history || []), { userInputMessage: current }];
     for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
         const entry = entries[entryIndex];
@@ -241,6 +250,7 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
         const parts = sourceTextParts(source?.content);
         addText(role, typeof message.content === 'string' ? message.content : '', source, message.modelId || model, message.origin || null);
         addImages(message.images || [], parts);
+        addFiles(message.documents || [], parts);
         for (const [kind, values, sourceType, idField] of [
             ['tool_use', message.toolUses || [], 'tool_use', 'id'],
             ['tool_result', message.userInputMessageContext?.toolResults || [], 'tool_result', 'tool_use_id']
@@ -256,7 +266,8 @@ export function buildKiroCacheProfile(payload, sourceInfo, config = {}, count = 
             if (part?.cache_control === undefined || part.type === 'text') continue;
             if (part.type === 'tool_use' && !message.toolUses?.some(value => value.toolUseId === part.id)
                 || part.type === 'tool_result' && !message.userInputMessageContext?.toolResults?.some(value => value.toolUseId === part.tool_use_id)
-                || !['image', 'image_url', 'tool_use', 'tool_result'].includes(part.type)) unmapped = true;
+                || part.type === 'document' && !message.documents?.length
+                || !['image', 'image_url', 'document', 'tool_use', 'tool_result'].includes(part.type)) unmapped = true;
         }
         if (entryIndex < entries.length - 1) markHistory();
         hasher.update(frame('end_message'));

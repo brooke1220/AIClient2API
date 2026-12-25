@@ -55,6 +55,35 @@ function fallbackEffort(requestedEffort, supportedLevels) {
     return 'medium';
 }
 
+function dynamicModelRequestFields(modelInfo, thinking, outputConfig, reasoningEffort, createResponse) {
+    if (!Array.isArray(modelInfo?.effortLevels) || modelInfo.effortLevels.length === 0
+        || !['output_config', 'reasoning'].includes(modelInfo.effortSchemaPath)) return undefined;
+    const supported = new Set(modelInfo.effortLevels.filter(value => typeof value === 'string' && value.length > 0));
+    const thinkingType = String(thinking?.type || '').toLowerCase().trim();
+    const thinkingActive = thinkingType === 'enabled' || thinkingType === 'adaptive';
+    const effortLevels = createResponse && thinkingType === 'disabled'
+        ? [...supported].filter(value => value !== 'xhigh' && value !== 'max') : [...supported];
+    const requested = resolveKiroRequestedEffort(thinking, outputConfig, reasoningEffort);
+    let effort = '';
+    if (requested && effortLevels.includes(requested)) {
+        effort = requested;
+    } else if (requested && EFFORT_ORDER.includes(requested)) {
+        const requestedIndex = EFFORT_ORDER.indexOf(requested);
+        effort = [...effortLevels].filter(value => EFFORT_ORDER.indexOf(value) >= 0
+            && EFFORT_ORDER.indexOf(value) < requestedIndex).at(-1) || '';
+    }
+    if (!effort && requested !== 'none' && (requested || thinkingActive)) {
+        effort = effortLevels.includes(modelInfo.defaultEffortLevel) ? modelInfo.defaultEffortLevel : effortLevels.at(-1) || '';
+    }
+
+    const fields = {};
+    if (effort) fields[createResponse ? 'reasoning' : modelInfo.effortSchemaPath] = { effort };
+    if (modelInfo.thinkingToggleable && (thinkingActive || thinkingType === 'disabled')) {
+        fields.thinking = { type: thinkingType === 'disabled' ? 'disabled' : 'adaptive' };
+    }
+    return Object.keys(fields).length ? fields : undefined;
+}
+
 /** Existing explicit fields win; active thinking.effort is the compatibility fallback. */
 export function resolveKiroRequestedEffort(thinking, outputConfig = null, reasoningEffort = null) {
     const type = String(thinking?.type || '').toLowerCase().trim();
@@ -70,8 +99,10 @@ export function resolveKiroRequestedEffort(thinking, outputConfig = null, reason
  * models must omit additionalModelRequestFields entirely; Kiro does not ignore
  * unknown fields.
  */
-export function buildKiroAdditionalModelRequestFields(model, thinking, outputConfig = null, reasoningEffort = null, { createResponse = false } = {}) {
+export function buildKiroAdditionalModelRequestFields(model, thinking, outputConfig = null, reasoningEffort = null, { createResponse = false, modelInfo = null } = {}) {
     const normalizedModel = normalizeModel(model);
+    const dynamicFields = dynamicModelRequestFields(modelInfo, thinking, outputConfig, reasoningEffort, createResponse);
+    if (dynamicFields) return dynamicFields;
     if (GPT_EFFORT_MODELS.has(normalizedModel)) {
         // Keep the pre-existing GPT behavior; the new thinking.effort fallback
         // belongs to Claude compatibility, not another model family's namespace.

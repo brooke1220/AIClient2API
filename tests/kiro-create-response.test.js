@@ -99,6 +99,25 @@ test('OAuth sends CreateResponse with independent instructions, history, tools a
     expect(summary).not.toContain('mock-signature');
 });
 
+test('CreateResponse converts supported Kiro document attachments into input_file items', async () => {
+    const { value, adapter, features } = backend(event('response.output_text.delta', { delta: 'read' }), completed);
+    value.authMethod = 'builder-id';
+    features.mockResolvedValue(featureResponse(true));
+    await warmInstructionsFlag(value);
+    const fileData = Buffer.from('document body').toString('base64');
+    await value.generateContent(model, {
+        messages: [{ role: 'user', content: [
+            { type: 'text', text: 'Summarize this file' },
+            { type: 'document', title: 'notes.md', source: { type: 'base64', media_type: 'text/markdown', data: fileData } }
+        ] }]
+    });
+    const sent = JSON.parse(adapter.mock.calls[0][0].data);
+    expect(sent.input).toEqual([{ role: 'user', content: [
+        { type: 'input_text', text: 'Summarize this file' },
+        { type: 'input_file', filename: 'notes.md', file_data: `data:text/markdown;base64,${fileData}` }
+    ] }]);
+});
+
 test.each([
     ['claude-sonnet-5', 'disabled', 'xhigh', { type: 'disabled', effort: 'high' }],
     ['claude-sonnet-5', 'disabled', 'max', { type: 'disabled', effort: 'high' }],
