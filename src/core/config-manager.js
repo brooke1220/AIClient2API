@@ -188,6 +188,9 @@ export async function initializeConfig(args = process.argv.slice(2), configFileP
         KIRO_SIDECAR_PATH: null,        // 自定义二进制路径（默认自动搜索）
         KIRO_SIDECAR_PROXY_URL: null,   // Kiro Sidecar 专用的上游代理地址
         KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1, // 只限制 CONNECT_TIMEOUT，仍受 REQUEST_MAX_RETRIES 约束
+        KIRO_PROXY_FALLBACK_ENABLED: false, // 允许 Kiro Sidecar 在账号独立代理建连失败时切换到全局代理
+        KIRO_PROXY_FAILURE_THRESHOLD: 3,
+        KIRO_PROXY_COOLDOWN_MS: 30000,
         UI_ENABLED: true           // 是否启用前端管理界面
     };
 

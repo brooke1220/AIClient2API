@@ -7,6 +7,7 @@ import { applyKiroErrorPolicy, kiroErrorReason, kiroThrottleLogDetail } from './
 import { normalizeKiroImages } from './kiro-images.js';
 import { createKiroSessionContext } from './kiro-session.js';
 import { kiroAccountBudget, kiroBudgetKey } from './kiro-account-budget.js';
+import { kiroProxyCircuits } from './kiro-proxy-fallback.js';
 import { createKiroRequestTrace, logKiroToolTrace } from './kiro-request-trace.js';
 import { appendKiroPromptAdditions, flattenKiroSystemPrompt, getKiroIdentityPrompt, prepareKiroToolDescription, shouldUseKiroThinkingPrompt } from './kiro-prompt-policy.js';
 import { KiroTruncationRecovery } from './kiro-truncation-recovery.js';
@@ -674,6 +675,20 @@ function createKiroEmptyResponseError() {
     return createEmptyUpstreamResponseError('Kiro');
 }
 
+function canRetryKiroSidecar(error, route) {
+    if (!error.retryable || route?.kind === 'global') return false;
+    // A peer's HTTP/2 REFUSED_STREAM permits retry on the same route only.
+    if (error.code === 'UPSTREAM_STREAM_REFUSED') return error.kiroSidecarPhase === 'headers' && error.response?.status === 502;
+    if (error.kiroBeforeSend || ['SIDECAR_BUSY', 'SIDECAR_UNAVAILABLE', 'TLS_SIDECAR_UNAVAILABLE'].includes(error.code)) return true;
+    // Without fallback, retain normal dial retries for direct and legacy
+    // transports. Older Go relays also used PROXY_CONNECT_ERROR for post-send EOF.
+    return !route && ['CONNECT_ERROR', 'CONNECT_TIMEOUT', 'DNS_ERROR'].includes(error.code);
+}
+
+function selectKiroProxyRoute(config) {
+    return kiroProxyCircuits.select(config, getProviderPoolManager()?.globalConfig ?? config);
+}
+
 function kiroRetryBudget(value, fallback = 3) {
     if ((typeof value !== 'number' && typeof value !== 'string') || (typeof value === 'string' && value.trim() === '')) return fallback;
     const number = Number(value);
@@ -965,6 +980,9 @@ export class KiroApiService {
             await kiroAccountBudget.reserve(kiroBudgetKey(this), this.config, signal,
                 () => waitForKiroRequestSlot(this.config, signal));
             signal?.throwIfAborted();
+            // The 400 already settled the primary's connection. Account for
+            // the compatible POST separately, but never leave a chosen backup.
+            if (options._kiroProxyRoute?.finish) options._kiroProxyRoute = selectKiroProxyRoute(this.config);
             return dispatch(compatible, true);
         }
     }
@@ -1065,7 +1083,7 @@ export class KiroApiService {
             options._kiroTraceTransport = options._transportContext.tlsSidecar ? 'kiro-sidecar+tls-sidecar' : 'kiro-sidecar';
             this._assertKiroAccountAvailable(options);
             prepareCache();
-            return await this._requestViaKiroSidecar(routedConfig, options._transportContext);
+            return await this._requestViaKiroSidecar(routedConfig, options._transportContext, options._kiroProxyRoute);
         }
 
         // Existing path: tls-sidecar / direct
@@ -1088,8 +1106,8 @@ export class KiroApiService {
      * the existing axios path. On sidecar self-errors (X-Kiro-Response-Source: sidecar),
      * throws with isKiroSidecarError=true so error handlers don't confuse it with AWS failures.
      */
-    async _requestViaKiroSidecar(routedConfig, context) {
-        return requestViaKiroSidecar(this.axiosInstance, routedConfig, this.config, context);
+    async _requestViaKiroSidecar(routedConfig, context, route) {
+        return requestViaKiroSidecar(this.axiosInstance, routedConfig, this.config, context, route);
     }
 
 /**
@@ -2981,6 +2999,13 @@ async saveCredentialsToFile(filePath, newData) {
                     logger.info(`[Kiro Stream] Using ${options._transportContext.tlsSidecar ? 'kiro-sidecar -> tls-sidecar (uTLS)' : 'kiro-sidecar'} transport`);
                 }
             }
+            if (options._transportContext.kind === 'kiro-sidecar') {
+                // Pin both exits after the start queue. A normal retry must not
+                // change routes just because another account tripped the circuit.
+                if (options._kiroProxyRoute === undefined) {
+                    options._kiroProxyRoute = selectKiroProxyRoute(this.config);
+                }
+            }
             const upstreamStartedAt = performance.now();
             trace?.dispatch(queuedAt, upstreamStartedAt);
             options.allowKiroSidecar = true;
@@ -3133,15 +3158,19 @@ async saveCredentialsToFile(filePath, newData) {
                 const connectTimeout = error.code === 'CONNECT_TIMEOUT';
                 const connectRetries = options._kiroConnectRetries ?? 0;
                 const connectLimit = kiroRetryBudget(this.config.KIRO_SIDECAR_CONNECT_MAX_RETRIES, 1);
-                const retry = error.retryable && !hasYieldedContent && retryCount < maxRetries
+                const proxyRoute = options._kiroProxyRoute;
+                const dialFailed = !hasYieldedContent && error.kiroBeforeSend === true && proxyRoute?.finish?.('failed');
+                const retry = canRetryKiroSidecar(error, proxyRoute) && !hasYieldedContent && retryCount < maxRetries
                     && (!connectTimeout || connectRetries < connectLimit);
                 const delay = retry ? baseDelay * Math.pow(2, retryCount) : 0;
                 const now = performance.now();
                 const detail = `[Kiro Stream] sidecar code=${error.code} status=${error.response?.status ?? error.status ?? 'none'}`
+                    + ` phase=${error.kiroSidecarPhase ?? 'unknown'}` + (proxyRoute ? ` route=${proxyRoute.kind}` : '')
                     + ` transport=${options._transportContext?.tlsSidecar ? 'rust+go' : 'rust'} proxy=${error.kiroProxyType ?? 'unknown'}`
                     + ` attempt=${retryCount + 1} attemptMs=${Math.round(now - attemptStartedAt)} elapsedMs=${Math.round(now - requestStartedAt)}`;
                 if (retry) {
-                    logger.warn(`${detail} retryInMs=${delay}`);
+                    if (dialFailed) options._kiroProxyRoute = proxyRoute.fallback;
+                    logger.warn(`${detail}${dialFailed ? ' fallback=global' : ''} retryInMs=${delay}`);
                     if (connectTimeout) options._kiroConnectRetries = connectRetries + 1;
                     trace?.finish(error);
                     transport.abort();
@@ -3256,6 +3285,8 @@ async saveCredentialsToFile(filePath, newData) {
             if (error === timeoutError) error.kiroStreamFailureLogged = true;
             throw error;
         } finally {
+            // Release an inconclusive half-open probe, including cancellation.
+            options._kiroProxyRoute?.finish?.();
             if (refusalCategory) {
                 logger.info(`[Kiro Stream] Upstream refusal: model=${model} messageId=${options.kiroMessageId ?? 'unavailable'} category=${refusalCategory}`);
             }

@@ -39,7 +39,7 @@
 - 同时开启 `KIRO_SIDECAR_ENABLED`、`TLS_SIDECAR_ENABLED`，且 `TLS_SIDECAR_ENABLED_PROVIDERS` 匹配 Kiro 时，已就绪的 Sidecar 使用 `Node.js → Rust → Go uTLS → 上游代理（如有）→ AWS`。仅开启 Rust 时仍由 Rust 直接出站；仅开启 TLS Sidecar 时保留原有 Go 路径。令牌刷新、模型发现和额度查询保留原有路径。
 - 串联时仍由 Node.js 按节点代理、插件绑定、`KIRO_SIDECAR_PROXY_URL`、`PROXY_URL` 的优先级解析上游代理，并经 Rust 交给 Go；不会改用 `TLS_SIDECAR_PROXY_URL`。本机两跳都绕过系统代理。
 - Rust 通过父进程配置的 `KIRO_TLS_SIDECAR_URL` 连接 Go 的 `/kiro/stream`；该地址只允许 `http://127.0.0.1:<port>`。请求仅传递串联模式标记，不接受任意中继地址；真实 HTTPS 目标仍由 Rust 先校验。
-- 每次生成开始时固定 Rust 实例和出站方式，重试不改变路径。Go 返回来源与协议标记，Rust 将 Go 故障标准化为本地错误；真实 AWS 状态码和错误正文保留。流中断向下游传播，已输出内容不重放。Go 不在一次调用中自动重发失败的 H2 请求。
+- 每次生成开始时固定 Rust 实例和是否串联 Go。启用账号代理自动降级后，只有经确认的发送前建连故障才可在重试时切换上游代理。Go 返回来源与协议标记，Rust 将 Go 故障标准化为本地错误。真实 AWS 状态码和错误正文保留。流中断向下游传播，已输出内容不重放。Go 不在一次调用中自动重发失败的 H2 请求。
 - 不经 Sidecar 和代理的直连生成请求，所有账号共用一个 keep-alive 连接池，空闲连接保留 30 秒（Node 全局 agent 为 5 秒，短于两轮对话之间的工具执行时间）。该超时只回收空闲连接，不会中断正在进行的长流。
 - Go 的 H2/H1 与 Rust 的本机 HTTP 连接均复用，响应字节流不做二次事件解析。显式 `SSL_CERT_FILE` 也用于 Go 的 CA 信任，证书及主机名校验仍开启。
 - Go 每个上游代理配置最多缓存 128 个目标地址，H2/H1 共用该容量；按最近使用时间淘汰。淘汰只回收空闲连接或等待活跃流结束，拨号锁在初始化请求及所有等待者退出后删除，不按历史目标地址永久保留。
@@ -91,6 +91,10 @@
 | `KIRO_PROMPT_CACHE_MIN_TOKENS_BY_MODEL` | `{}` | 按最终上游模型 ID 覆盖本地门槛，须为正整数；默认 Sonnet 1024，其它 4096，不代表已验证的 Kiro 门槛。 |
 | `SSE_HEARTBEAT_INTERVAL_MS` | 15000 | SSE 心跳间隔；0 关闭。不会在背压期间继续堆积心跳。 |
 | `KIRO_SIDECAR_CONNECT_MAX_RETRIES` | 1 | 只限制 Kiro Sidecar 返回 `CONNECT_TIMEOUT` 后的额外重试次数。0 关闭该类重试，非法值回退到 1。所有网络重试合计仍受 `REQUEST_MAX_RETRIES` 限制。 |
+| `KIRO_PROXY_FALLBACK_ENABLED` | false | 仅对 Kiro Sidecar 生成请求启用账号独立代理到全局代理的自动降级。 |
+| `KIRO_PROXY_FAILURE_THRESHOLD` | 3 | 触发冷却的连续建连失败次数，正整数。 |
+| `KIRO_PROXY_COOLDOWN_MS` | 30000 | 冷却时长，1 至 2147483647 毫秒。管理页面以秒显示。 |
+| `KIRO_PROXY_FALLBACK_DISABLED` | false | 账号级设置。设为 true 后，该账号始终遵循原有代理选择，不参与降级和冷却。 |
 | `KIRO_FIRST_EVENT_TIMEOUT_MS` | 30000 | 从实际发起上游请求开始，等待有意义的文本、思考或工具事件；元数据字节不算首事件。0 关闭。 |
 | `KIRO_REFRESH_AHEAD_MINUTES` | 10 | 请求侧与定时检查共用的提前续期窗口；独立于 `CRON_NEAR_MINUTES` 检查频率。必须是正数，无效值回退默认。 |
 | `KIRO_REFRESH_JITTER_MS` | 30000 | 按凭据身份确定性地增加 0 到该值的提前量，错开批量续期；0 关闭。 |
@@ -122,9 +126,9 @@ Kiro 的上游尝试期限与下游写入期限分别管理；上游结束不意
 
 `REQUEST_MAX_RETRIES` 默认 3，表示首次尝试之外的网络重试次数。Kiro 接受非负安全整数及转换后满足该条件的数字字符串（包括科学计数法）。负数、小数、空值或非法值回退为 3。重试采用指数退避，配置很大的次数会显著延长失败等待。
 
-Sidecar 连续建连超时时，按默认建连时限 10 秒、首次退避 1 秒计算，两次尝试合计约 21 秒，另加请求体接收、排队与构建时间。需要恢复此前的重试次数时，在 `configs/config.json` 中将 `KIRO_SIDECAR_CONNECT_MAX_RETRIES` 设为与 `REQUEST_MAX_RETRIES` 相同的值。已输出内容或调用方已取消时不会重放。
+仅开启 Rust 时，按默认建连时限 10 秒、首次退避 1 秒计算，连续两次建连超时合计约 21 秒，另加请求体接收、排队与构建时间。Rust → Go 串联时，Go 代理拨号和 SOCKS5 握手或 HTTP CONNECT 共用 15 秒时限。首事件时限若先到，本次尝试会被取消，不触发代理降级。已输出内容或调用方已取消时不会重放。
 
-排查时按同一个请求 ID 查看 `[Kiro Stream] sidecar` 行。每行记录错误码、Sidecar 状态码、传输路径、代理协议、本次尝试和累计耗时，以及是否退避重试。首事件超时日志中的 `waiting_headers` 表示还没收到上游响应头，`waiting_first_event` 表示已有响应头但缺少有效模型事件。客户端断开按阶段记录，`after_first_write` 仅表示服务端已接受首次模型事件写入。
+排查时按同一个请求 ID 查看 `[Kiro Stream] sidecar` 行。每行记录错误码、Sidecar 状态码、错误阶段、传输路径、代理协议、本次尝试和累计耗时，以及是否退避重试。首事件超时日志中的 `waiting_headers` 表示还没收到上游响应头，`waiting_first_event` 表示已有响应头但缺少有效模型事件。客户端断开按阶段记录，`after_first_write` 仅表示服务端已接受首次模型事件写入。
 
 本轮修复参考固定源码快照：`kiro-gateway@a5292ca` 的指定凭证/匹配注册文件与截断优先工具映射，`Kiro-Go@f8f6071` 的明确暂停处理，`sub2api@9c2cca9` 的权威可调度状态复查，以及 `new-api@7de10f2` 的逐次下游写入期限。参考设计只用于对应的 Kiro 修复，没有迁移其它平台的配额规则或改变其它渠道默认行为。UUID 代理绑定与 API Key runtime origin 的待验证问题不在本轮修复范围内。
 
@@ -137,6 +141,18 @@ Base64 独立缓存保存在凭证目录的 `.kiro-base64/<原始配置指纹>.j
 账号池的模型能力快照另行绑定凭证来源及端点、代理配置的身份指纹。更换凭证来源或相关配置后，旧快照立即失效；旧配置下尚未完成的发现也不能回写新快照。配置重载仍保留活跃请求和等待队列，单纯 UUID 或 access token 轮换不清除同一来源的有效能力。选择账号时只读取速率预算，不提前占用启动次数；相同 API Key 或相同凭证文件共用预算，Base64 账号按各自稳定凭证文件隔离。
 
 开启动态发现后，已发现模型的输出上限用于校验 `max_tokens`，输入容量用于上下文占用百分比的估算；显式配置的自定义上下文容量优先。真实上游 token 计数优先于估算。缓存本地估算需显式启用，不代表上游实际缓存命中或收费数据；具体口径、来源与历史迁移见 [Kiro 缓存计量](KIRO_PROMPT_CACHE.md)。
+
+### 账号代理故障处理
+
+升级时重建 Rust Sidecar，串联时同时重建 Go Sidecar。开关在“Kiro 性能与流式设置”内，保存后对后续请求生效。只适用于经 Rust 或 Rust → Go 发送的生成请求，包括流式、缓冲和非流式。令牌刷新、用量查询、模型发现和其他提供商保持原路径。
+
+- 主出口必须是明确配置的 `NODE_PROXY_URL`。备用出口只取全局 `PROXY_URL`，沿用 Sidecar 无需勾选提供商的规则。未配置、无效或等价时保留原有路由。降级不会改用插件绑定、Sidecar 专用代理或服务器直连。
+- 只接受可信 Sidecar 错误中带 `beforeSend=true` 的可重试 `CONNECT_TIMEOUT`、`PROXY_CONNECT_ERROR`、`DNS_ERROR`，并校验对应阶段。旧版本缺少标记时不会换出口。代理认证或配置错误、上游 HTTP 错误、首事件超时、流中断、客户端取消均不触发降级。
+- 使用剩余网络重试预算切换一次，连接超时还受 `KIRO_SIDECAR_CONNECT_MAX_RETRIES` 限制。只换出口，保留账号与会话。备用出口建连也失败时结束本次请求。出口 IP 可能变化，固定出口账号应单独禁用降级。
+- 无论是否开启降级，Sidecar 等待响应头时遇到普通断线，或旧版 Go 返回无法确认发送阶段的 `PROXY_CONNECT_ERROR`，均停止原路重发，避免重复生成。Go 收到 HTTP/2 明确拒绝处理的 `REFUSED_STREAM` 时，允许在剩余预算内按原路径重试，不记作代理故障。已选备用出口时不再追加重试。
+- 账号健康检查遇到 Sidecar 本地错误时，结果显示“未判定”。保留原健康状态和失败次数，不会据此暂停或恢复账号。
+- 同一进程内按完整代理配置共享状态，端口或认证信息不同的代理分开统计。主出口收到上游响应头即清零连续失败次数，备用出口成功不清零主出口失败次数。达到阈值前，新请求仍从主出口开始。冷却期间新请求直接走备用出口。到期后只放行一个请求试用主出口，其他并发请求继续走备用出口。试用建连失败则重新冷却，取消则释放试用名额。重启清空状态。
+- `fallback=global` 表示即将改走全局代理。按请求 ID 查看 `[Kiro Proxy]` 的 `state=cooldown`、`reason=probe`、`reason=recovered`，这些日志不包含代理地址或凭证。
 
 ## Sidecar 本机信任与证书更新
 

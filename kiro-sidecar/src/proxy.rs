@@ -74,6 +74,7 @@ async fn handle_stream_inner(
             state.config.max_payload_bytes
         ),
         retryable: false,
+        before_send: false,
     };
 
     // Known framing reserves exactly Content-Length. For chunked requests,
@@ -101,6 +102,7 @@ async fn handle_stream_inner(
             phase: "local",
             message,
             retryable: true,
+            before_send: false,
         }
     })?;
 
@@ -134,6 +136,7 @@ async fn handle_stream_inner(
             phase: "proxy",
             message: e,
             retryable: false,
+            before_send: false,
         })?;
 
     // 5. Build and send upstream request.
@@ -158,7 +161,7 @@ async fn handle_stream_inner(
         }
     })?;
     if control.use_tls_sidecar {
-        validate_relay_response(&upstream_resp)?;
+        validate_relay_response(&upstream_resp, control.proxy_url.is_some())?;
     }
 
     // 6. Build response with sidecar headers and streamed body.
@@ -212,7 +215,7 @@ async fn handle_stream_inner(
 
 /// Only trusted relay metadata can classify an error as local. The upstream's
 /// HTTP status and body remain untouched, even for 401/403/429/502 responses.
-fn validate_relay_response(response: &reqwest::Response) -> Result<(), SidecarError> {
+fn validate_relay_response(response: &reqwest::Response, proxied: bool) -> Result<(), SidecarError> {
     let headers = response.headers();
     if headers
         .get(H_PROTOCOL_VERSION)
@@ -226,12 +229,19 @@ fn validate_relay_response(response: &reqwest::Response) -> Result<(), SidecarEr
         Some("sidecar")
             if response.status().is_client_error() || response.status().is_server_error() =>
         {
-            Err(relay_error(
+            let mut error = relay_error(
                 headers
                     .get("x-kiro-error-code")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or(""),
-            ))
+            );
+            // Older relays report some post-send failures as proxy errors too.
+            // The local TCP hop to Go cannot establish what happened upstream.
+            error.before_send = proxied
+                && response.status() == StatusCode::BAD_GATEWAY
+                && is_proxy_dial_failure(error.code)
+                && headers.get("x-kiro-before-send").is_some_and(|v| v == "1");
+            Err(error)
         }
         _ => Err(relay_error("TLS_SIDECAR_PROTOCOL_ERROR")),
     }
@@ -249,6 +259,7 @@ fn relay_error(code: &str) -> SidecarError {
         "DNS_ERROR" => ("DNS_ERROR", "dns", true),
         "CONNECT_ERROR" => ("CONNECT_ERROR", "connect", true),
         "PROXY_CONNECT_ERROR" => ("PROXY_CONNECT_ERROR", "proxy", true),
+        "UPSTREAM_STREAM_REFUSED" => ("UPSTREAM_STREAM_REFUSED", "headers", true),
         "UPSTREAM_HEADERS_ERROR" => ("UPSTREAM_HEADERS_ERROR", "headers", true),
         _ => ("TLS_SIDECAR_PROTOCOL_ERROR", "local", false),
     };
@@ -259,10 +270,15 @@ fn relay_error(code: &str) -> SidecarError {
         phase,
         message: code.into(),
         retryable,
+        before_send: false,
     }
 }
 
 // ── Error classification ──────────────────────────────────────────────
+
+fn is_proxy_dial_failure(code: &str) -> bool {
+    matches!(code, "CONNECT_TIMEOUT" | "PROXY_CONNECT_ERROR" | "DNS_ERROR")
+}
 
 /// Classify a reqwest send error into a structured `SidecarError`.
 fn classify_reqwest_error(err: reqwest::Error, proxied: bool) -> SidecarError {
@@ -274,11 +290,15 @@ fn classify_reqwest_error(err: reqwest::Error, proxied: bool) -> SidecarError {
         details.push_str(&cause.to_string().to_lowercase());
         source = cause.source();
     }
-    let (code, phase, retryable) = if details.contains("proxy authentication required")
+    // hyper-util reports SOCKS5 negotiation and rejected credentials separately.
+    let proxy_auth = details.contains("proxy authentication required")
         || details.contains("proxy authorization required")
+        || details.contains("user/pass authentication")
+        || details.contains("implements authentication incorrectly")
+        || details.contains("credentials not accepted")
         || details.contains("407 ")
-        || details.contains("status code 407")
-    {
+        || details.contains("status code 407");
+    let (code, phase, retryable) = if proxy_auth {
         ("PROXY_AUTH_FAILED", "proxy", false)
     } else if tls_error || details.contains("certificate") || details.contains("tls handshake") {
         ("TLS_ERROR", "tls", false)
@@ -304,6 +324,8 @@ fn classify_reqwest_error(err: reqwest::Error, proxied: bool) -> SidecarError {
         // Do not return URLs, proxy credentials, or provider-generated strings.
         message: code.to_string(),
         retryable,
+        // is_timeout() alone does not establish whether a request was sent.
+        before_send: proxied && err.is_connect() && is_proxy_dial_failure(code),
     }
 }
 
@@ -333,8 +355,12 @@ mod tests {
     #[test]
     fn relay_upstream_statuses_are_not_local_errors() {
         for status in [200, 401, 403, 429, 502] {
-            let response = relay_response(status, Some("1"), Some("upstream"), Some("TLS_ERROR"));
-            assert!(validate_relay_response(&response).is_ok(), "{status}");
+            let mut response =
+                relay_response(status, Some("1"), Some("upstream"), Some("CONNECT_TIMEOUT"));
+            response
+                .headers_mut()
+                .insert("x-kiro-before-send", HeaderValue::from_static("1"));
+            assert!(validate_relay_response(&response, true).is_ok(), "{status}");
         }
     }
 
@@ -351,7 +377,7 @@ mod tests {
             (Some("1"), Some("sidecar"), 502, Some("UNKNOWN_ERROR")),
         ] {
             let response = relay_response(status, version, source, code);
-            let error = validate_relay_response(&response).unwrap_err();
+            let error = validate_relay_response(&response, true).unwrap_err();
             assert_eq!(error.code, "TLS_SIDECAR_PROTOCOL_ERROR");
             assert!(!error.retryable);
         }
@@ -370,14 +396,93 @@ mod tests {
             ("DNS_ERROR", "dns", true),
             ("CONNECT_ERROR", "connect", true),
             ("PROXY_CONNECT_ERROR", "proxy", true),
+            ("UPSTREAM_STREAM_REFUSED", "headers", true),
             ("UPSTREAM_HEADERS_ERROR", "headers", true),
         ] {
             let response = relay_response(502, Some("1"), Some("sidecar"), Some(code));
-            let error = validate_relay_response(&response).unwrap_err();
+            let error = validate_relay_response(&response, true).unwrap_err();
             assert_eq!(error.code, code);
             assert_eq!(error.phase, phase);
             assert_eq!(error.retryable, retryable);
             assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+            assert!(!error.before_send);
+            assert!(serde_json::to_value(&error)
+                .unwrap()
+                .get("beforeSend")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn relay_before_send_requires_a_verified_proxy_dial_failure() {
+        for (code, proxied, marker, expected) in [
+            ("CONNECT_TIMEOUT", true, "1", true),
+            ("DNS_ERROR", true, "1", true),
+            ("PROXY_CONNECT_ERROR", true, "1", true),
+            ("CONNECT_TIMEOUT", false, "1", false),
+            ("PROXY_CONNECT_ERROR", true, "true", false),
+            ("PROXY_AUTH_FAILED", true, "1", false),
+            ("TLS_ERROR", true, "1", false),
+            ("UPSTREAM_HEADERS_ERROR", true, "1", false),
+            ("UPSTREAM_STREAM_REFUSED", true, "1", false),
+            ("TLS_SIDECAR_CONNECTION_ERROR", true, "1", false),
+        ] {
+            let mut response = relay_response(502, Some("1"), Some("sidecar"), Some(code));
+            response
+                .headers_mut()
+                .insert("x-kiro-before-send", HeaderValue::from_static(marker));
+            let error = validate_relay_response(&response, proxied).unwrap_err();
+            let json = serde_json::to_value(&error).unwrap();
+            assert_eq!(json["beforeSend"] == true, expected, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_dial_timeout_and_authentication_rejection_are_distinct() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        for method in [Some(0xff), Some(2), None] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("socks5h://test:secret@{}", listener.local_addr().unwrap());
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .proxy(reqwest::Proxy::all(proxy).unwrap())
+                .connect_timeout(Duration::from_millis(500))
+                .build()
+                .unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut hello = [0; 2];
+                socket.read_exact(&mut hello).await.unwrap();
+                let mut methods = vec![0; hello[1] as usize];
+                socket.read_exact(&mut methods).await.unwrap();
+                if let Some(method) = method {
+                    socket.write_all(&[5, method]).await.unwrap();
+                    if method == 2 {
+                        // RFC 1929 user/password offered but rejected.
+                        let mut login = [0; b"\x01\x04test\x06secret".len()];
+                        socket.read_exact(&mut login).await.unwrap();
+                        socket.write_all(&[1, 1]).await.unwrap();
+                    }
+                } else {
+                    // No SOCKS5 reply until the client's connect timer expires.
+                    let _ = socket.read_u8().await;
+                }
+            });
+            let err = client.post("https://127.0.0.1/").send().await.unwrap_err();
+            server.abort();
+            let error = classify_reqwest_error(err, true);
+            if method.is_some() {
+                assert_eq!(error.code, "PROXY_AUTH_FAILED");
+                assert!(!error.retryable);
+                assert!(!error.before_send);
+            } else {
+                assert_eq!(error.code, "CONNECT_TIMEOUT");
+                assert!(error.before_send);
+            }
         }
     }
 

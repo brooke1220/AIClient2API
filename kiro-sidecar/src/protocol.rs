@@ -70,6 +70,9 @@ pub struct SidecarError {
     pub message: String,
     /// Whether the caller may retry the request.
     pub retryable: bool,
+    /// Positive proof of a failed proxy dial before sending the business request.
+    #[serde(rename = "beforeSend", skip_serializing_if = "std::ops::Not::not")]
+    pub before_send: bool,
 }
 
 impl SidecarError {
@@ -141,6 +144,7 @@ pub fn extract_control_headers(
                 phase: "local",
                 message: "invalid TLS sidecar mode".into(),
                 retryable: false,
+                before_send: false,
             })
         }
     };
@@ -167,6 +171,7 @@ pub fn validate_auth(headers: &HeaderMap, config: &Config) -> Result<(), Sidecar
             phase: "auth",
             message: "missing or invalid X-Kiro-Sidecar-Token".into(),
             retryable: false,
+            before_send: false,
         });
     }
     Ok(())
@@ -189,6 +194,7 @@ pub fn validate_protocol_version(headers: &HeaderMap) -> Result<(), SidecarError
                 "unsupported protocol version '{version}', expected '{PROTOCOL_VERSION}'"
             ),
             retryable: false,
+            before_send: false,
         });
     }
     Ok(())
@@ -208,6 +214,7 @@ fn validate_target_url(headers: &HeaderMap, config: &Config) -> Result<Url, Side
             phase: "auth",
             message: "X-Target-Url header is required".into(),
             retryable: false,
+            before_send: false,
         });
     }
 
@@ -218,6 +225,7 @@ fn validate_target_url(headers: &HeaderMap, config: &Config) -> Result<Url, Side
         phase: "auth",
         message: format!("X-Target-Url is not a valid URL: {e}"),
         retryable: false,
+        before_send: false,
     })?;
 
     if !config.is_target_allowed(&url) {
@@ -228,6 +236,7 @@ fn validate_target_url(headers: &HeaderMap, config: &Config) -> Result<Url, Side
             phase: "auth",
             message: "target URL origin is not in the allowlist".into(),
             retryable: false,
+            before_send: false,
         });
     }
 
@@ -235,11 +244,6 @@ fn validate_target_url(headers: &HeaderMap, config: &Config) -> Result<Url, Side
 }
 
 fn validate_proxy_url(headers: &HeaderMap) -> Result<Option<String>, SidecarError> {
-    let raw = match headers.get(H_PROXY_URL).and_then(|v| v.to_str().ok()) {
-        Some(v) if !v.is_empty() => v,
-        _ => return Ok(None),
-    };
-
     let invalid_proxy = || SidecarError {
         status: StatusCode::BAD_REQUEST,
         source: "sidecar",
@@ -249,6 +253,11 @@ fn validate_proxy_url(headers: &HeaderMap) -> Result<Option<String>, SidecarErro
             "X-Proxy-Url must be an http, https, socks5 or socks5h proxy with a valid host and port"
                 .into(),
         retryable: false,
+        before_send: false,
+    };
+    let raw = match headers.get(H_PROXY_URL) {
+        Some(v) => v.to_str().map_err(|_| invalid_proxy())?,
+        None => return Ok(None),
     };
     // reqwest can silently ignore unsupported schemes; reject them before
     // constructing a client so a configured proxy can never become direct.
@@ -322,6 +331,7 @@ mod tests {
     #[test]
     fn unsupported_or_malformed_proxies_are_rejected() {
         for proxy in [
+            "",
             "ftp://user:secret@localhost:8080",
             "socks4://localhost:8080",
             "http://localhost:8080/path",
@@ -336,6 +346,19 @@ mod tests {
             assert!(!error.retryable);
             assert!(!error.message.contains("secret"));
         }
+    }
+
+    #[test]
+    fn non_ascii_proxy_header_cannot_fall_back_to_direct() {
+        let mut headers = valid_headers();
+        headers.insert(
+            H_PROXY_URL,
+            HeaderValue::from_bytes(b"http://\xff@localhost:8080").unwrap(),
+        );
+        let error = extract_control_headers(&headers, &test_config()).unwrap_err();
+        assert_eq!(error.code, "INVALID_PROXY");
+        assert!(!error.retryable);
+        assert!(!error.before_send);
     }
 
     /// Helper to build a Config with sensible test defaults.
@@ -532,6 +555,7 @@ mod tests {
             phase: "auth",
             message: "bad token".into(),
             retryable: false,
+            before_send: false,
         };
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);

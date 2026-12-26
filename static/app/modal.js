@@ -1007,6 +1007,23 @@ function renderProviderList(providers) {
     }
 }
 
+function renderKiroProxyFallback(providerType, provider = null) {
+    if (providerType !== 'claude-kiro-oauth' && !providerType.startsWith('claude-kiro-oauth-')) return '';
+    const disabled = provider?.KIRO_PROXY_FALLBACK_DISABLED === true || provider?.KIRO_PROXY_FALLBACK_DISABLED === 'true';
+    const attributes = provider
+        ? `data-config-key="KIRO_PROXY_FALLBACK_DISABLED" data-config-value="${disabled}" disabled`
+        : 'id="newKiroProxyFallbackDisabled"';
+    return `
+        <div class="${provider ? 'config-item' : 'form-group'}">
+            <label data-i18n="modal.provider.kiroProxyFallback">${t('modal.provider.kiroProxyFallback')}</label>
+            <select class="form-control" ${attributes} aria-label="${t('modal.provider.kiroProxyFallback')}">
+                <option value="false" ${!disabled ? 'selected' : ''} data-i18n="modal.provider.kiroProxyFallbackInherit">${t('modal.provider.kiroProxyFallbackInherit')}</option>
+                <option value="true" ${disabled ? 'selected' : ''} data-i18n="modal.provider.kiroProxyFallbackNever">${t('modal.provider.kiroProxyFallbackNever')}</option>
+            </select>
+        </div>
+    `;
+}
+
 /**
  * 渲染提供商配置
  * @param {Object} provider - 提供商对象
@@ -1092,6 +1109,7 @@ function renderProviderConfig(provider) {
                 <small class="form-text">${t('modal.provider.nodeProxyUrlHint')}</small>
                 ${provider.NODE_PROXY_URL?.includes('[credentials hidden]') ? `<small class="form-text">${t('modal.provider.nodeProxyCredentialsHint')}</small>` : ''}
             </div>
+            ${renderKiroProxyFallback(currentProviderType, provider)}
         </div>
     `;
     
@@ -1272,7 +1290,7 @@ function getFieldOrder(provider) {
         'isHealthy', 'lastUsed', 'usageCount', 'errorCount', 'lastErrorTime',
         'uuid', 'isDisabled', 'lastHealthCheckTime', 'lastHealthCheckModel', 'lastErrorMessage',
         'notSupportedModels', 'supportedModels', 'refreshCount', 'needsRefresh', '_lastSelectionSeq',
-        'lastRefreshTime', 'lastSuccessTime', 'NODE_PROXY_URL'
+        'lastRefreshTime', 'lastSuccessTime', 'NODE_PROXY_URL', 'KIRO_PROXY_FALLBACK_DISABLED'
     ];
     
     // 尝试从当前模态框上下文中获取提供商类型
@@ -1676,6 +1694,7 @@ function showAddProviderForm(providerType) {
                 <input type="text" id="newNodeProxyUrl" placeholder="${t('config.proxy.urlPlaceholder')}" data-i18n-placeholder="config.proxy.urlPlaceholder">
                 <small class="form-text" data-i18n="modal.provider.nodeProxyUrlHint">${t('modal.provider.nodeProxyUrlHint')}</small>
             </div>
+            ${renderKiroProxyFallback(providerType)}
         </div>
         <div id="dynamicConfigFields">
             <!-- 动态配置字段将在这里显示 -->
@@ -1862,6 +1881,8 @@ async function addProvider(providerType) {
         queueLimit,
         NODE_PROXY_URL: document.getElementById('newNodeProxyUrl')?.value.trim() || null
     };
+    const fallbackDisabled = document.getElementById('newKiroProxyFallbackDisabled');
+    if (fallbackDisabled) providerConfig.KIRO_PROXY_FALLBACK_DISABLED = fallbackDisabled.value === 'true';
     
     // 根据提供商类型动态收集配置字段（自动匹配 utils.js 中的定义）
     const allFields = getProviderTypeFields(providerType);
@@ -1982,16 +2003,14 @@ async function performHealthCheck(providerType) {
         );
         
         if (response.success) {
-            const { successCount, failCount, totalCount, results } = response;
-            
-            // 统计跳过的数量（checkHealth 未启用的）
+            const { successCount, failCount, results } = response;
             const skippedCount = results ? results.filter(r => r.success === null).length : 0;
             
             let message = `${t('modal.provider.healthCheck.complete', { success: successCount })}`;
             if (failCount > 0) message += t('modal.provider.healthCheck.abnormal', { fail: failCount });
             if (skippedCount > 0) message += t('modal.provider.healthCheck.skipped', { skipped: skippedCount });
             
-            showToast(t('common.info'), message, failCount > 0 ? 'warning' : 'success');
+            showToast(t('common.info'), message, failCount > 0 || skippedCount > 0 ? 'warning' : 'success');
             
             // 只有当有节点从不健康恢复为健康时，才需要重新加载配置以刷新适配器实例
             if (successCount > 0) {
@@ -2046,6 +2065,13 @@ async function performSingleHealthCheck(uuid, event) {
 
         if (!response.success) {
             showToast(t('common.error'), t('modal.provider.healthCheckSingleFailed', { message: t('common.error') }), 'error');
+            return;
+        }
+
+        if (response.skipped && response.healthy === null) {
+            showToast(t('common.warning'), t('modal.provider.healthCheckSingleSkipped', {
+                message: response.message || t('common.error')
+            }), 'warning');
             return;
         }
 

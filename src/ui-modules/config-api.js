@@ -31,7 +31,7 @@ function parseKiroSettings(config) {
         if (!choices.includes(config[field])) throw new Error(`${field} must be one of: ${choices.join(', ')}`);
         settings[field] = config[field];
     }
-    for (const field of ['KIRO_DYNAMIC_MODELS', 'KIRO_REQUEST_TRACE']) {
+    for (const field of ['KIRO_DYNAMIC_MODELS', 'KIRO_REQUEST_TRACE', 'KIRO_PROXY_FALLBACK_ENABLED']) {
         const value = config[field];
         if (value === undefined) continue;
         if (typeof value !== 'boolean' && !(typeof value === 'string' && /^(true|false)$/i.test(value))) {
@@ -41,6 +41,8 @@ function parseKiroSettings(config) {
     }
     for (const [field, allowZero, integer, max] of [
         ['KIRO_SIDECAR_CONNECT_MAX_RETRIES', true, true, Number.MAX_SAFE_INTEGER],
+        ['KIRO_PROXY_FAILURE_THRESHOLD', false, true, Number.MAX_SAFE_INTEGER],
+        ['KIRO_PROXY_COOLDOWN_MS', false, true, 2147483647],
         ['KIRO_FIRST_EVENT_TIMEOUT_MS', true, true, 2147483647],
         ['KIRO_STREAM_IDLE_TIMEOUT_MS', true, true, 2147483647],
         ['KIRO_MODEL_CACHE_TTL_MS', true, true, Number.MAX_SAFE_INTEGER],
@@ -169,6 +171,9 @@ export async function handleGetConfig(req, res, currentConfig) {
         KIRO_DYNAMIC_MODELS: currentConfig.KIRO_DYNAMIC_MODELS === true,
         KIRO_TOOL_STREAM_MODE: currentConfig.KIRO_TOOL_STREAM_MODE ?? 'validated',
         KIRO_SIDECAR_CONNECT_MAX_RETRIES: currentConfig.KIRO_SIDECAR_CONNECT_MAX_RETRIES ?? 1,
+        KIRO_PROXY_FALLBACK_ENABLED: currentConfig.KIRO_PROXY_FALLBACK_ENABLED === true,
+        KIRO_PROXY_FAILURE_THRESHOLD: currentConfig.KIRO_PROXY_FAILURE_THRESHOLD ?? 3,
+        KIRO_PROXY_COOLDOWN_MS: currentConfig.KIRO_PROXY_COOLDOWN_MS ?? 30000,
         KIRO_FIRST_EVENT_TIMEOUT_MS: currentConfig.KIRO_FIRST_EVENT_TIMEOUT_MS ?? 30000,
         KIRO_STREAM_IDLE_TIMEOUT_MS: currentConfig.KIRO_STREAM_IDLE_TIMEOUT_MS ?? 120000,
         KIRO_REQUEST_TRACE: currentConfig.KIRO_REQUEST_TRACE === true,
@@ -493,6 +498,9 @@ async function _handleUpdateConfig(req, res, currentConfig, body) {
                 KIRO_DYNAMIC_MODELS: currentConfig.KIRO_DYNAMIC_MODELS,
                 KIRO_TOOL_STREAM_MODE: currentConfig.KIRO_TOOL_STREAM_MODE,
                 KIRO_SIDECAR_CONNECT_MAX_RETRIES: currentConfig.KIRO_SIDECAR_CONNECT_MAX_RETRIES,
+                KIRO_PROXY_FALLBACK_ENABLED: currentConfig.KIRO_PROXY_FALLBACK_ENABLED,
+                KIRO_PROXY_FAILURE_THRESHOLD: currentConfig.KIRO_PROXY_FAILURE_THRESHOLD,
+                KIRO_PROXY_COOLDOWN_MS: currentConfig.KIRO_PROXY_COOLDOWN_MS,
                 KIRO_FIRST_EVENT_TIMEOUT_MS: currentConfig.KIRO_FIRST_EVENT_TIMEOUT_MS,
                 KIRO_STREAM_IDLE_TIMEOUT_MS: currentConfig.KIRO_STREAM_IDLE_TIMEOUT_MS,
                 KIRO_REQUEST_TRACE: currentConfig.KIRO_REQUEST_TRACE,

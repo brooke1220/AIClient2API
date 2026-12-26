@@ -194,9 +194,41 @@ test('genuine AWS 401 still marks the credential for refresh', async () => {
     expect(value._markCredentialNeedRefresh).toHaveBeenCalledTimes(1);
 });
 
+test.each(['rust', 'rust+go'])('%s retries a refused node proxy once through the global proxy', async transport => {
+    const value = backend({
+        NODE_PROXY_URL: `socks5://127.0.0.1:${await freePort()}`,
+        PROXY_URL: `http://backup:test@127.0.0.1:${fixture.proxyPort}`,
+        KIRO_SIDECAR_PROXY_URL: 'http://127.0.0.1:0',
+        KIRO_PROXY_FALLBACK_ENABLED: true, REQUEST_MAX_RETRIES: 3
+    });
+    const events = await collect(generate(value, transport === 'rust' ? rust.context : chain()));
+    expect(events.filter(event => event.type === 'content').map(event => event.content)).toEqual(['你好', '你好']);
+    expect(fixture.connects.map(headers => headers['proxy-authorization'])).toEqual([
+        `Basic ${Buffer.from('backup:test').toString('base64')}`
+    ]);
+    expect(fixture.requests).toHaveLength(1);
+    expect(fixture.requests[0].headers.authorization).toBe('Bearer mock-only');
+    expect((await tls.health()).kiro_relay_requests).toBe(transport === 'rust' ? 0 : 2);
+});
+
+test.each([['rust', true], ['rust+go', true], ['rust', false], ['rust+go', false]])(
+    '%s does not replay a POST read by the upstream before disconnect (fallback=%s)', async (transport, enabled) => {
+        fixture.handler = (_req, res) => res.destroy();
+        const value = backend({
+            NODE_PROXY_URL: `http://primary:test@127.0.0.1:${fixture.proxyPort}`,
+            PROXY_URL: `http://backup:test@127.0.0.1:${fixture.proxyPort}`,
+            KIRO_PROXY_FALLBACK_ENABLED: enabled, REQUEST_MAX_RETRIES: 3
+        });
+        await expect(collect(generate(value, transport === 'rust' ? rust.context : chain())))
+            .rejects.toMatchObject({ isKiroSidecarError: true, code: 'UPSTREAM_HEADERS_ERROR', kiroBeforeSend: false });
+        expect(fixture.requests).toHaveLength(1);
+        expect(fixture.connects).toHaveLength(1);
+    });
+
 test('Go proxy-auth failure is nonretryable and never penalizes the AWS credential', async () => {
     fixture.proxyAuth = false;
-    const value = backend({ NODE_PROXY_URL: `http://127.0.0.1:${fixture.proxyPort}`, REQUEST_MAX_RETRIES: 2 });
+    const value = backend({ NODE_PROXY_URL: `http://127.0.0.1:${fixture.proxyPort}`, REQUEST_MAX_RETRIES: 2,
+        KIRO_PROXY_FALLBACK_ENABLED: true, PROXY_URL: `http://backup:test@127.0.0.1:${fixture.proxyPort}` });
     await expect(collect(generate(value))).rejects.toMatchObject({ code: 'PROXY_AUTH_FAILED', isKiroSidecarError: true, retryable: false, shouldSwitchCredential: false, skipErrorCount: true });
     expect(fixture.connects).toHaveLength(1);
     expect(fixture.requests).toHaveLength(0);

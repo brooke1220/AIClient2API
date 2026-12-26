@@ -35,6 +35,7 @@ describe('management configuration persistence', () => {
         KIRO_DYNAMIC_MODELS: true,
         KIRO_REQUEST_TRACE: true,
         KIRO_TOOL_STREAM_MODE: 'incremental', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 2,
+        KIRO_PROXY_FALLBACK_ENABLED: true, KIRO_PROXY_FAILURE_THRESHOLD: 5, KIRO_PROXY_COOLDOWN_MS: 45123,
         KIRO_FIRST_EVENT_TIMEOUT_MS: 1001, KIRO_STREAM_IDLE_TIMEOUT_MS: 150000,
         KIRO_MODEL_CACHE_TTL_MS: 120000,
         KIRO_REFRESH_AHEAD_MINUTES: 2.5,
@@ -101,6 +102,7 @@ describe('management configuration persistence', () => {
         expect((await save(settings)).statusCode).toBe(200);
         const disabled = { KIRO_DYNAMIC_MODELS: false, KIRO_REQUEST_TRACE: false, KIRO_MODEL_CACHE_TTL_MS: 0, KIRO_REFRESH_JITTER_MS: 0,
             KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 0,
+            KIRO_PROXY_FALLBACK_ENABLED: false,
             KIRO_FIRST_EVENT_TIMEOUT_MS: 0, KIRO_STREAM_IDLE_TIMEOUT_MS: 0 };
         expect((await save(disabled)).statusCode).toBe(200);
         expect(await readSaved()).toMatchObject({ ...settings, ...disabled });
@@ -119,6 +121,7 @@ describe('management configuration persistence', () => {
             KIRO_DYNAMIC_MODELS: false, KIRO_MODEL_CACHE_TTL_MS: 300000,
             KIRO_REQUEST_TRACE: false,
             KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1,
+            KIRO_PROXY_FALLBACK_ENABLED: false, KIRO_PROXY_FAILURE_THRESHOLD: 3, KIRO_PROXY_COOLDOWN_MS: 30000,
             KIRO_FIRST_EVENT_TIMEOUT_MS: 30000, KIRO_STREAM_IDLE_TIMEOUT_MS: 120000,
             KIRO_REFRESH_AHEAD_MINUTES: 10, KIRO_REFRESH_JITTER_MS: 30000,
             KIRO_REFRESH_WAIT_TIMEOUT_MS: 15000,
@@ -219,6 +222,7 @@ describe('management configuration persistence', () => {
 
     test.each([
         ['KIRO_FIRST_EVENT_TIMEOUT_MS', 2147483647], ['KIRO_STREAM_IDLE_TIMEOUT_MS', 1],
+        ['KIRO_PROXY_FAILURE_THRESHOLD', 1], ['KIRO_PROXY_COOLDOWN_MS', 1], ['KIRO_PROXY_COOLDOWN_MS', 2147483647],
         ['KIRO_PROMPT_CACHE_DEFAULT_TTL_MS', 1], ['KIRO_PROMPT_CACHE_DEFAULT_TTL_MS', 3600000],
         ['KIRO_PROMPT_CACHE_MAX_ENTRIES', 1], ['KIRO_PROMPT_CACHE_MAX_ENTRIES', 1048576]
     ])('accepts the boundary %s = %p', async (field, value) => {
@@ -232,6 +236,9 @@ describe('management configuration persistence', () => {
         ['KIRO_REQUEST_API', 'unknown'],
         ['KIRO_TOOL_STREAM_MODE', 'partial'], ['KIRO_TOOL_STREAM_MODE', true],
         ['KIRO_SIDECAR_CONNECT_MAX_RETRIES', -1], ['KIRO_SIDECAR_CONNECT_MAX_RETRIES', 0.5],
+        ['KIRO_PROXY_FALLBACK_ENABLED', 'on'], ['KIRO_PROXY_FALLBACK_ENABLED', null], ['KIRO_PROXY_FALLBACK_ENABLED', 1],
+        ['KIRO_PROXY_FAILURE_THRESHOLD', 0], ['KIRO_PROXY_FAILURE_THRESHOLD', 1.5], ['KIRO_PROXY_FAILURE_THRESHOLD', Number.MAX_SAFE_INTEGER + 1],
+        ['KIRO_PROXY_COOLDOWN_MS', 0], ['KIRO_PROXY_COOLDOWN_MS', 0.1], ['KIRO_PROXY_COOLDOWN_MS', 2147483648],
         ['KIRO_FIRST_EVENT_TIMEOUT_MS', 2147483648], ['KIRO_FIRST_EVENT_TIMEOUT_MS', ''],
         ['KIRO_STREAM_IDLE_TIMEOUT_MS', -1], ['KIRO_STREAM_IDLE_TIMEOUT_MS', null],
         ['KIRO_MODEL_CACHE_TTL_MS', -1], ['KIRO_MODEL_CACHE_TTL_MS', null],

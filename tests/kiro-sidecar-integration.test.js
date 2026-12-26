@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import http2 from 'node:http2';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -381,6 +382,36 @@ test('proxy credentials remain isolated when only the password changes', async (
     expect(fixture.connects.map(headers => headers['proxy-authorization'])).toEqual([
         `Basic ${Buffer.from('account:first').toString('base64')}`, `Basic ${Buffer.from('account:second').toString('base64')}`,
     ]);
+});
+
+test('a stalled SOCKS5 handshake trips the shared circuit and only the global proxy reaches the upstream', async () => {
+    await restart({ KIRO_SIDECAR_CONNECT_TIMEOUT_SECS: '1' });
+    const sockets = [];
+    const stalled = net.createServer(socket => {
+        sockets.push(socket);
+        socket.on('error', () => {});
+        socket.resume();
+    });
+    const port = await listen(stalled);
+    try {
+        const config = {
+            KIRO_FIRST_EVENT_TIMEOUT_MS: 5000, REQUEST_MAX_RETRIES: 1, KIRO_PROXY_FALLBACK_ENABLED: true,
+            KIRO_PROXY_FAILURE_THRESHOLD: 1, NODE_PROXY_URL: `socks5://127.0.0.1:${port}`,
+            PROXY_URL: `http://127.0.0.1:${fixture.proxyPort}`
+        };
+        for (const uuid of ['account-A', 'account-B']) {
+            const events = await collect(generate(backend({ ...config, uuid })));
+            expect(events.some(event => event.type === 'content')).toBe(true);
+        }
+        expect(sockets).toHaveLength(1);
+        expect(fixture.connects).toHaveLength(1); // pooled global connection
+        expect(fixture.requests).toHaveLength(2);
+        expect(fixture.requests[0].remotePort).toBe(fixture.requests[1].remotePort);
+        expect(logger.warn).toHaveBeenCalledWith(expect.stringMatching(/CONNECT_TIMEOUT .*phase=connect .*fallback=global/));
+    } finally {
+        for (const socket of sockets) socket.destroy();
+        await new Promise(resolve => stalled.close(resolve));
+    }
 });
 
 test('proxy authentication errors are nonretryable local failures', async () => {

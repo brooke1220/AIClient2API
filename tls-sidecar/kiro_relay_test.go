@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,7 +21,7 @@ import (
 
 func TestKiroRelayPreservesUpstreamErrorAndStripsControlHeaders(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, name := range []string{"X-Kiro-Protocol-Version", "X-Kiro-Sidecar-Token", "X-Target-Url", "X-Proxy-Url", "Proxy-Authorization", "X-Remove"} {
+		for _, name := range []string{"X-Kiro-Protocol-Version", "X-Kiro-Before-Send", "X-Kiro-Sidecar-Token", "X-Target-Url", "X-Proxy-Url", "Proxy-Authorization", "X-Remove"} {
 			if r.Header.Get(name) != "" {
 				t.Errorf("local header %s reached upstream", name)
 			}
@@ -35,6 +36,7 @@ func TestKiroRelayPreservesUpstreamErrorAndStripsControlHeaders(t *testing.T) {
 		w.Header().Set("X-Kiro-Response-Source", "sidecar")
 		w.Header().Set("X-Kiro-Protocol-Version", "spoofed")
 		w.Header().Set("X-Kiro-Error-Code", "TLS_ERROR")
+		w.Header().Set("X-Kiro-Before-Send", "1")
 		w.Header().Set("Retry-After", "7")
 		w.WriteHeader(http.StatusForbidden)
 		io.WriteString(w, "exact upstream error")
@@ -59,6 +61,7 @@ func TestKiroRelayPreservesUpstreamErrorAndStripsControlHeaders(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/kiro/stream", strings.NewReader(`{"message":"hello"}`))
 	r.Header.Set("X-Kiro-Protocol-Version", "1")
 	r.Header.Set("X-Kiro-Sidecar-Token", "local-secret")
+	r.Header.Set("X-Kiro-Before-Send", "1")
 	r.Header.Set("X-Target-Url", upstream.URL)
 	r.Header.Set("Authorization", "Bearer test")
 	r.Header.Set("Proxy-Authorization", "local-proxy-secret")
@@ -74,6 +77,150 @@ func TestKiroRelayPreservesUpstreamErrorAndStripsControlHeaders(t *testing.T) {
 	}
 	if w.Header().Get("Retry-After") != "7" {
 		t.Error("retry-after was lost")
+	}
+	if w.Header().Get("X-Kiro-Before-Send") != "" {
+		t.Error("upstream spoofed a pre-send failure")
+	}
+}
+
+func TestKiroRelayMarksProxyDialFailuresOnly(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+		marker string
+	}{
+		{http.StatusBadGateway, "PROXY_CONNECT_ERROR", "1"},
+		{http.StatusProxyAuthRequired, "PROXY_AUTH_FAILED", ""},
+	} {
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				t.Errorf("unexpected request to proxy: %s", r.Method)
+			}
+			w.WriteHeader(tc.status)
+		}))
+		r := httptest.NewRequest(http.MethodPost, "/kiro/stream", strings.NewReader("{}"))
+		r.Header.Set("X-Kiro-Protocol-Version", "1")
+		r.Header.Set(headerTarget, "https://upstream.invalid/generate")
+		r.Header.Set(headerProxy, proxy.URL)
+		w := httptest.NewRecorder()
+		handleKiroProxy(w, r)
+		proxy.Close()
+		if w.Code != 502 || w.Header().Get("X-Kiro-Error-Code") != tc.code || w.Header().Get("X-Kiro-Before-Send") != tc.marker {
+			t.Fatalf("unexpected relay result for CONNECT %d: %d %v", tc.status, w.Code, w.Header())
+		}
+	}
+}
+
+func TestKiroProxyHandshakeFailure(t *testing.T) {
+	for _, tc := range []struct {
+		scheme string
+		action string
+	}{
+		{"socks5", "timeout"},
+		{"socks5h", "timeout"},
+		{"http", "timeout"},
+		{"socks5", "cancel"},
+		{"http", "cancel"},
+		{"socks5", "caller-deadline"},
+		{"http", "caller-deadline"},
+		{"socks5", "reject-auth"},
+	} {
+		t.Run(tc.scheme+"/"+tc.action, func(t *testing.T) {
+			listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			listener.SetDeadline(time.Now().Add(3 * time.Second))
+			proxyURL := tc.scheme + "://" + listener.Addr().String()
+			budget := 15 * time.Second
+			callerBudget := 30 * time.Second
+			if tc.action == "timeout" {
+				budget = 300 * time.Millisecond
+			} else if tc.action == "caller-deadline" {
+				callerBudget = 300 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), callerBudget)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				conn, err := dialViaProxyWithTimeout(ctx, "tcp", "upstream.invalid:443", proxyURL, budget)
+				if conn != nil {
+					conn.Close()
+				}
+				done <- err
+			}()
+
+			// Complete TCP connect and read the greeting, then leave the tunnel
+			// handshake blocked. A TCP-only deadline would never fire here.
+			conn, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(3 * time.Second))
+			greeting := []byte{5, 1, 0}
+			if tc.scheme == "http" {
+				greeting = []byte("CONNECT ")
+			}
+			got := make([]byte, len(greeting))
+			if _, err := io.ReadFull(conn, got); err != nil || string(got) != string(greeting) {
+				t.Fatalf("proxy handshake %q: %v", got, err)
+			}
+			wantCode, wantMarker := "CONNECT_TIMEOUT", "1"
+			switch tc.action {
+			case "cancel":
+				cancel()
+				wantCode, wantMarker = "PROXY_CONNECT_ERROR", ""
+			case "caller-deadline":
+				wantMarker = ""
+			case "reject-auth":
+				if _, err := conn.Write([]byte{5, 0xff}); err != nil {
+					t.Fatal(err)
+				}
+				wantCode, wantMarker = "PROXY_AUTH_FAILED", ""
+			}
+			select {
+			case err = <-done:
+				if err == nil || (tc.action == "cancel" && !errors.Is(err, context.Canceled)) {
+					t.Fatalf("unexpected dial result: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("proxy handshake did not terminate")
+			}
+			code := classifyProxyError(err, true)
+			w := httptest.NewRecorder()
+			writeProxyError(w, true, http.StatusBadGateway, code, err)
+			if code != wantCode || w.Header().Get("X-Kiro-Before-Send") != wantMarker {
+				t.Fatalf("unexpected error metadata for %v: %v", err, w.Header())
+			}
+		})
+	}
+}
+
+func TestKiroRelayRequiresDialEvidenceForBeforeSend(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		code   string
+		marker string
+	}{
+		{context.DeadlineExceeded, "CONNECT_TIMEOUT", ""},
+		{io.ErrUnexpectedEOF, "UPSTREAM_HEADERS_ERROR", ""},
+		{&proxyDialError{context.Canceled}, "UPSTREAM_HEADERS_ERROR", ""},
+		{http2.StreamError{Code: http2.ErrCodeRefusedStream}, "UPSTREAM_STREAM_REFUSED", ""},
+		{http2.StreamError{Code: http2.ErrCodeInternal}, "UPSTREAM_HEADERS_ERROR", ""},
+		{errors.New("stream error: REFUSED_STREAM"), "UPSTREAM_HEADERS_ERROR", ""},
+		{&proxyDialError{errors.New("no acceptable authentication methods")}, "PROXY_AUTH_FAILED", ""},
+		{&proxyDialError{errors.New("username/password authentication failed")}, "PROXY_AUTH_FAILED", ""},
+		{&proxyDialError{context.DeadlineExceeded}, "CONNECT_TIMEOUT", "1"},
+		{&proxyDialError{&net.DNSError{Err: "lookup failed"}}, "DNS_ERROR", "1"},
+	} {
+		code := classifyKiroRelayError(tc.err, true)
+		w := httptest.NewRecorder()
+		writeProxyError(w, true, http.StatusBadGateway, code, tc.err)
+		if code != tc.code || w.Header().Get("X-Kiro-Before-Send") != tc.marker {
+			t.Errorf("unexpected error metadata for %v: %v", tc.err, w.Header())
+		}
 	}
 }
 

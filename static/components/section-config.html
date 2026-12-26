@@ -361,6 +361,35 @@
                         <small id="kiroRequestTraceNote" class="form-text" data-i18n="config.log.kiroRequestTraceNote">默认关闭。开启后可在 info 或 debug 日志中查看 [Kiro Trace]，排查请求耗时和上游拒绝。追踪不记录提示词、凭证或工具正文。</small>
                     </div>
                 </div>
+                <div class="form-group">
+                    <div class="kiro-setting-label">
+                        <label id="kiroProxyFallbackLabel" for="kiroProxyFallbackEnabled" data-i18n="config.kiroSettings.proxyFallback">账号代理故障时自动降级</label>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="kiroProxyFallbackEnabled" role="switch" aria-labelledby="kiroProxyFallbackLabel" aria-describedby="kiroProxyFallbackNote">
+                            <span class="toggle-slider"></span>
+                        </label>
+                        <button type="button" data-kiro-reset="kiroProxyFallbackEnabled" aria-describedby="kiroProxyFallbackLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
+                    </div>
+                    <small id="kiroProxyFallbackNote" class="form-text" data-i18n="config.kiroSettings.proxyFallbackNote">仅适用于经 Kiro Sidecar 发送的生成请求。账号独立代理建连失败时，可在现有重试次数内改用全局代理（PROXY_URL）一次。出口 IP 可能变化，需固定出口的账号可单独禁用。降级不会直连。</small>
+                </div>
+                <div class="config-row">
+                    <div class="form-group">
+                        <div class="kiro-setting-label">
+                            <label id="kiroProxyFailureThresholdLabel" for="kiroProxyFailureThreshold" data-i18n="config.kiroSettings.proxyFailureThreshold">连续建连失败次数</label>
+                            <button type="button" data-kiro-reset="kiroProxyFailureThreshold" aria-describedby="kiroProxyFailureThresholdLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
+                        </div>
+                        <input type="number" id="kiroProxyFailureThreshold" class="form-control" min="1" max="9007199254740991" step="1" value="3" required aria-describedby="kiroProxyFailureThresholdNote">
+                        <small id="kiroProxyFailureThresholdNote" class="form-text" data-i18n="config.kiroSettings.proxyFailureThresholdNote">使用相同代理配置的账号共享计数。默认连续失败 3 次后进入冷却。</small>
+                    </div>
+                    <div class="form-group">
+                        <div class="kiro-setting-label">
+                            <label id="kiroProxyCooldownLabel" for="kiroProxyCooldownSeconds" data-i18n="config.kiroSettings.proxyCooldown">代理冷却时间（秒）</label>
+                            <button type="button" data-kiro-reset="kiroProxyCooldownSeconds" aria-describedby="kiroProxyCooldownLabel" data-i18n="config.kiroSettings.reset">恢复默认</button>
+                        </div>
+                        <input type="number" id="kiroProxyCooldownSeconds" class="form-control" min="0.001" max="2147483.647" step="0.001" value="30" required aria-describedby="kiroProxyCooldownNote">
+                        <small id="kiroProxyCooldownNote" class="form-text" data-i18n="config.kiroSettings.proxyCooldownNote">冷却期间新请求使用全局代理。默认 30 秒后放行一个请求试用原代理，成功后恢复。</small>
+                    </div>
+                </div>
                 <small class="form-text" data-i18n="config.kiroSettings.scopeNote">保存后自动重载并生效；节点单独设置的同名配置优先。</small>
             </div>
 

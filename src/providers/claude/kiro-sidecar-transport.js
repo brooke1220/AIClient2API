@@ -4,6 +4,9 @@ import { isTLSSidecarEnabledForProvider, resolveProxyUrlForProvider } from '../.
 import { getTLSSidecar } from '../../utils/tls-sidecar.js';
 import { getNormalizedErrorResponseText, isRetryableNetworkError } from '../../utils/common.js';
 
+const SIDECAR_PHASES = new Set(['local', 'auth', 'proxy', 'dns', 'connect', 'tls', 'headers', 'response']);
+const PROXY_DIAL_PHASE = { CONNECT_TIMEOUT: 'connect', PROXY_CONNECT_ERROR: 'proxy', DNS_ERROR: 'dns' };
+
 export function markKiroSidecarError(error, code = 'SIDECAR_TRANSPORT_ERROR', retryable = false) {
     error.isKiroSidecarError = true;
     error.skipErrorCount = true;
@@ -34,9 +37,9 @@ function outboundHeaders(instance, routed) {
     return axios.AxiosHeaders.concat(defaults, headers);
 }
 
-function prepareRequest(instance, routed, config, context) {
+function prepareRequest(instance, routed, config, context, route) {
     const headers = outboundHeaders(instance, routed);
-    const proxy = resolveProxyUrlForProvider(config, config.MODEL_PROVIDER || 'claude-kiro-oauth', { forSidecar: 'kiro' });
+    const proxy = route?.proxyUrl ?? resolveProxyUrlForProvider(config, config.MODEL_PROVIDER || 'claude-kiro-oauth', { forSidecar: 'kiro' });
     const data = Buffer.isBuffer(routed.data) ? routed.data
         : Buffer.from((typeof routed.data === 'string' ? routed.data : JSON.stringify(routed.data)) ?? '');
     const limit = Number(config.KIRO_MAX_PAYLOAD_BYTES) > 0 ? Number(config.KIRO_MAX_PAYLOAD_BYTES) : 10 * 1024 * 1024;
@@ -58,13 +61,13 @@ function prepareRequest(instance, routed, config, context) {
     return { headers, data };
 }
 
-export async function requestViaKiroSidecar(instance, routed, config, context) {
+export async function requestViaKiroSidecar(instance, routed, config, context, route) {
     context ||= getKiroSidecar().getTransportContext();
     if (!context?.baseUrl || !context.localToken) {
         throw markKiroSidecarError(new Error('Kiro sidecar instance is unavailable'), 'SIDECAR_UNAVAILABLE', true);
     }
     let prepared;
-    try { prepared = prepareRequest(instance, routed, config, context); }
+    try { prepared = prepareRequest(instance, routed, config, context, route); }
     catch (error) {
         if (error.isKiroSidecarError) throw error;
         throw markKiroSidecarError(new Error('Invalid Kiro sidecar request configuration'), 'SIDECAR_REQUEST_ERROR');
@@ -102,11 +105,20 @@ export async function requestViaKiroSidecar(instance, routed, config, context) {
             && typeof detail.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(detail.code) && typeof detail.retryable === 'boolean';
         const error = new Error(valid ? `Kiro sidecar ${detail.code}` : 'Invalid Kiro sidecar error body');
         error.response = response;
+        if (valid && SIDECAR_PHASES.has(detail.phase)) {
+            error.kiroSidecarPhase = detail.phase;
+            // A timeout or an old relay's proxy error alone is not proof that
+            // the upstream has not already received the generation request.
+            error.kiroBeforeSend = response.status === 502 && detail.beforeSend === true
+                && detail.retryable && PROXY_DIAL_PHASE[detail.code] === detail.phase;
+        }
         // Report only the scheme used by this attempt, never the URL or credentials.
         const proxy = prepared.headers.get('X-Proxy-Url');
         error.kiroProxyType = proxy ? /^(https?|socks(?:4a?|5h?)?):/i.exec(proxy)?.[1].toLowerCase() ?? 'other' : 'none';
         throw markKiroSidecarError(error, valid ? detail.code : 'SIDECAR_PROTOCOL_ERROR', valid && detail.retryable);
     }
+    // A genuine upstream HTTP error also proves that the proxy connected.
+    if (!routed.signal?.aborted) route?.finish?.('connected');
     delete response.headers['x-kiro-response-source'];
     delete response.headers['x-kiro-protocol-version'];
     if (response.status < 200 || response.status >= 300) {
@@ -114,6 +126,9 @@ export async function requestViaKiroSidecar(instance, routed, config, context) {
             response.config, response.request, response);
     }
     response.data.on('error', error => {
+        // destroy(signal.reason) re-emits the application's own deadline error.
+        // Do not turn it into a retryable Sidecar failure.
+        if (routed.signal?.aborted && error === routed.signal.reason) return;
         markKiroSidecarError(error, 'SIDECAR_STREAM_ERROR', true);
         if (!response.data.destroyed) response.data.destroy(error);
     });

@@ -431,7 +431,11 @@ func proxyRequest(w http.ResponseWriter, r *http.Request, kiro bool) {
 	rt := getOrCreateRT(proxyURL)
 	resp, err := rt.RoundTrip(outReq)
 	if err != nil {
-		code := classifyProxyError(err, proxyURL != "")
+		classify := classifyProxyError
+		if kiro {
+			classify = classifyKiroRelayError
+		}
+		code := classify(err, proxyURL != "")
 		log.Printf("[TLS-Sidecar] RoundTrip error for %s: %s", parsed.Host, code)
 		writeProxyError(w, kiro, http.StatusBadGateway, code, err)
 		return
@@ -550,11 +554,20 @@ func dialUTLSWithProtocols(ctx context.Context, network, addr, proxyURL string, 
 // ──────────────── Proxy Dialer ────────────────
 
 func dialViaProxy(ctx context.Context, network, addr string, proxyURL string) (net.Conn, error) {
+	return dialViaProxyWithTimeout(ctx, network, addr, proxyURL, 15*time.Second)
+}
+
+func dialViaProxyWithTimeout(ctx context.Context, network, addr, proxyURL string, timeout time.Duration) (net.Conn, error) {
 	parsed, err := url.Parse(proxyURL)
 	if err != nil || parsed.Hostname() == "" {
 		return nil, fmt.Errorf("invalid proxy url")
 	}
 
+	// A net.Dialer timeout ends at TCP connect. The same deadline must cover
+	// SOCKS negotiation and authentication or the entire HTTP CONNECT exchange.
+	connectCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var conn net.Conn
 	switch strings.ToLower(parsed.Scheme) {
 	case "socks5", "socks5h":
 		var auth *proxy.Auth
@@ -568,23 +581,34 @@ func dialViaProxy(ctx context.Context, network, addr string, proxyURL string) (n
 		if port == "" {
 			port = "1080"
 		}
-		dialer, err := proxy.SOCKS5("tcp", net.JoinHostPort(parsed.Hostname(), port), auth, &net.Dialer{
-			Timeout: 15 * time.Second,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("socks5 dialer: %w", err)
+		dialer, dialErr := proxy.SOCKS5("tcp", net.JoinHostPort(parsed.Hostname(), port), auth, &net.Dialer{})
+		if dialErr != nil {
+			return nil, fmt.Errorf("socks5 dialer: %w", dialErr)
 		}
-		if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
-			return ctxDialer.DialContext(ctx, network, addr)
+		ctxDialer, ok := dialer.(proxy.ContextDialer)
+		if !ok {
+			return nil, fmt.Errorf("socks5 dialer does not support cancellation")
 		}
-		return dialer.Dial(network, addr)
+		conn, err = ctxDialer.DialContext(connectCtx, network, addr)
 
 	case "http", "https":
-		return dialHTTPProxy(ctx, addr, parsed, nil)
+		conn, err = dialHTTPProxy(connectCtx, addr, parsed, nil)
 
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme: %s", parsed.Scheme)
 	}
+	if err == nil {
+		return conn, nil
+	}
+	// Caller cancellation is not evidence that this proxy failed.
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// A socket can reach an inherited deadline before the parent timer runs.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return nil, context.DeadlineExceeded
+	}
+	return nil, &proxyDialError{err}
 }
 
 // Keep any tunnel bytes read together with the CONNECT response headers.
@@ -597,9 +621,7 @@ func (conn *bufferedProxyConn) Read(p []byte) (int, error) {
 	return conn.reader.Read(p)
 }
 
-func dialHTTPProxy(ctx context.Context, addr string, parsed *url.URL, tlsConfig *tls.Config) (net.Conn, error) {
-	connectCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+func dialHTTPProxy(connectCtx context.Context, addr string, parsed *url.URL, tlsConfig *tls.Config) (net.Conn, error) {
 	port := parsed.Port()
 	if port == "" {
 		port = "80"
@@ -632,8 +654,9 @@ func dialHTTPProxy(ctx context.Context, addr string, parsed *url.URL, tlsConfig 
 	}
 	stopCancellation := context.AfterFunc(connectCtx, func() { conn.Close() })
 	defer stopCancellation()
-	deadline, _ := connectCtx.Deadline()
-	conn.SetDeadline(deadline)
+	if deadline, ok := connectCtx.Deadline(); ok {
+		conn.SetDeadline(deadline)
+	}
 
 	connectReq := &http.Request{
 		Method: http.MethodConnect,
@@ -648,12 +671,20 @@ func dialHTTPProxy(ctx context.Context, addr string, parsed *url.URL, tlsConfig 
 	}
 	if err = connectReq.Write(conn); err != nil {
 		conn.Close()
+		if connectCtx.Err() != nil {
+			return nil, connectCtx.Err()
+		}
 		return nil, fmt.Errorf("proxy CONNECT write: %w", err)
 	}
 	reader := bufio.NewReader(conn)
 	response, err := http.ReadResponse(reader, connectReq)
 	if err != nil {
 		conn.Close()
+		// The socket deadline may fire just before connectCtx is marked done.
+		// Keep the timeout classification without exposing malformed replies.
+		if os.IsTimeout(err) || connectCtx.Err() == context.DeadlineExceeded {
+			return nil, context.DeadlineExceeded
+		}
 		return nil, fmt.Errorf("invalid proxy CONNECT response")
 	}
 	if response.StatusCode != http.StatusOK {

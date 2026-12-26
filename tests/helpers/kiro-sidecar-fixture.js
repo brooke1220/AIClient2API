@@ -64,7 +64,7 @@ export async function createFixture() {
     const sockets = new Set(), sessions = new Set(), children = new Set();
     const fixture = { caFile: file('ca.pem'), ca: fs.readFileSync(file('ca.pem')), requests: [], connects: [],
         handler: (_req, res) => res.end('ok'), proxyAuth: true };
-    let tlsBinary;
+    let tlsBinary = process.env.KIRO_TLS_SIDECAR_TEST_BINARY;
     fixture.startTLS = async () => {
         if (!tlsBinary) {
             tlsBinary = file(`tls-sidecar${process.platform === 'win32' ? '.exe' : ''}`);

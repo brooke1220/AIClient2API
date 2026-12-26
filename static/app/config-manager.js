@@ -11,6 +11,8 @@ let isCurrentPasswordDefault = false;
 
 const kiroNumberFields = [
     { key: 'KIRO_SIDECAR_CONNECT_MAX_RETRIES', id: 'kiroSidecarConnectMaxRetries', label: 'connectRetries', defaultValue: 1, allowZero: true, integer: true, max: Number.MAX_SAFE_INTEGER },
+    { key: 'KIRO_PROXY_FAILURE_THRESHOLD', id: 'kiroProxyFailureThreshold', label: 'proxyFailureThreshold', defaultValue: 3, allowZero: false, integer: true, max: Number.MAX_SAFE_INTEGER },
+    { key: 'KIRO_PROXY_COOLDOWN_MS', id: 'kiroProxyCooldownSeconds', label: 'proxyCooldown', defaultValue: 30000, allowZero: false, integer: true, max: 2147483647, scale: 1000 },
     { key: 'KIRO_FIRST_EVENT_TIMEOUT_MS', id: 'kiroFirstEventTimeoutSeconds', label: 'firstEventTimeout', defaultValue: 30000, allowZero: true, integer: true, max: 2147483647, scale: 1000 },
     { key: 'KIRO_STREAM_IDLE_TIMEOUT_MS', id: 'kiroStreamIdleTimeoutSeconds', label: 'streamIdleTimeout', defaultValue: 120000, allowZero: true, integer: true, max: 2147483647, scale: 1000 },
     { key: 'KIRO_MODEL_CACHE_TTL_MS', id: 'kiroModelCacheTtlMs', label: 'modelCacheTtl', defaultValue: 300000, allowZero: true, integer: true, max: Number.MAX_SAFE_INTEGER },
@@ -523,6 +525,8 @@ async function loadConfiguration() {
 
         const kiroDynamicModelsEl = document.getElementById('kiroDynamicModels');
         if (kiroDynamicModelsEl) kiroDynamicModelsEl.checked = data.KIRO_DYNAMIC_MODELS === true;
+        const kiroProxyFallbackEl = document.getElementById('kiroProxyFallbackEnabled');
+        if (kiroProxyFallbackEl) kiroProxyFallbackEl.checked = data.KIRO_PROXY_FALLBACK_ENABLED === true;
         for (const { key, id, defaultValue, scale = 1 } of kiroNumberFields) {
             const input = document.getElementById(id);
             if (input) input.value = (data[key] ?? defaultValue) / scale;
@@ -811,6 +815,8 @@ async function saveConfiguration(options = {}) {
 
     const kiroDynamicModelsEl = document.getElementById('kiroDynamicModels');
     if (kiroDynamicModelsEl) config.KIRO_DYNAMIC_MODELS = kiroDynamicModelsEl.checked;
+    const kiroProxyFallbackEl = document.getElementById('kiroProxyFallbackEnabled');
+    if (kiroProxyFallbackEl) config.KIRO_PROXY_FALLBACK_ENABLED = kiroProxyFallbackEl.checked;
     for (const { key, id, label, allowZero, integer, max, scale = 1 } of kiroNumberFields) {
         const input = document.getElementById(id);
         if (!input) continue;

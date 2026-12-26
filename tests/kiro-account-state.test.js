@@ -112,6 +112,65 @@ describe('Kiro account availability uses authoritative pool state', () => {
 });
 
 describe('Kiro health checks and manual recovery', () => {
+    test.each(['performInitialHealthChecks', 'performHealthChecks'])('%s preserves healthy accounts on Kiro Sidecar failures', async method => {
+        const { pool, config } = createPool();
+        Object.assign(config, { errorCount: 1, usageCount: 7 });
+        const before = { ...config };
+        const error = Object.assign(new Error('proxy unavailable'), {
+            code: 'CONNECT_TIMEOUT', isKiroSidecarError: true, skipErrorCount: true
+        });
+        const generateContent = jest.fn().mockRejectedValue(error);
+        getServiceAdapter.mockReturnValue({ generateContent });
+        await pool[method]();
+        expect(generateContent).toHaveBeenCalledTimes(1);
+        expect(config).toEqual(before);
+    });
+
+    test('a Sidecar failure gives no manual recovery approval and hides proxy details', async () => {
+        const { pool, config } = createPool();
+        pool.markProviderUnhealthyImmediately(TYPE, config, '403 account suspended');
+        const error = Object.assign(new Error('socks5://user:pass@private-proxy:1080'), {
+            code: 'PROXY_CONNECT_ERROR', isKiroSidecarError: true, skipErrorCount: true
+        });
+        getServiceAdapter.mockReturnValue({ generateContent: jest.fn().mockRejectedValue(error) });
+        const result = await pool._checkProviderHealth(TYPE, config, { manualRecovery: true });
+        expect(result).toMatchObject({ success: null, skipped: true, modelName: MODEL, errorMessage: expect.stringContaining(error.code) });
+        expect(result.errorMessage).not.toMatch(/private-proxy|user:pass/);
+        expect(result.kiroRecoverySnapshot).toBeUndefined();
+        expect(config).toMatchObject({ isHealthy: false, kiroAccountSuspended: true });
+    });
+
+    test('the local health deadline can expire before a stalled proxy dial returns its Sidecar error', async () => {
+        const { pool, config } = createPool({ NODE_PROXY_URL: 'socks5://proxy.invalid:1080', KIRO_SIDECAR_ENABLED: true });
+        const before = { ...config };
+        const generateContent = jest.fn((_, __, { signal }) => new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }));
+        getServiceAdapter.mockReturnValue({ generateContent });
+        jest.useFakeTimers();
+        try {
+            const probe = pool.performHealthChecks();
+            await jest.runAllTimersAsync();
+            await probe;
+            expect(generateContent).toHaveBeenCalledTimes(1);
+            expect(config).toEqual(before);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    test.each([
+        [TYPE, { code: 'ERR_BAD_RESPONSE', response: { status: 403 } }],
+        [TYPE, { code: 'KIRO_STREAM_INTEGRITY' }],
+        ['claude-custom', { code: 'CONNECT_TIMEOUT', isKiroSidecarError: true }]
+    ])('keeps existing health check failure handling for %s %p', async (type, details) => {
+        const { pool, config } = createPool({}, type);
+        const error = Object.assign(new Error('health check failed'), { ...details, skipErrorCount: true });
+        getServiceAdapter.mockReturnValue({ generateContent: jest.fn().mockRejectedValue(error) });
+        await pool.performHealthChecks();
+        expect(config.isHealthy).toBe(false);
+    });
+
     test.each(['performInitialHealthChecks', 'performHealthChecks'])('%s respects strong pauses while probing ordinary failures', async method => {
         const { pool } = createPool();
         pool.providerPools[TYPE] = [

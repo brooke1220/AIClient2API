@@ -25,7 +25,8 @@ import path from 'node:path';
 import {
     handleAddProvider, handleUpdateProvider, handleGetProviderType, handleGetProviders,
     handleDetectProviderModels, handleDeleteUnhealthyProviders, handleRefreshUnhealthyUuids,
-    handleDeleteProvider, handleDisableEnableProvider, handleRefreshProviderUuid
+    handleDeleteProvider, handleDisableEnableProvider, handleRefreshProviderUuid,
+    handleHealthCheck, handleSingleProviderHealthCheck
 } from '../src/ui-modules/provider-api.js';
 import { getServiceAdapter, invalidateServiceAdapter } from '../src/providers/adapter.js';
 import { broadcastEvent } from '../src/ui-modules/event-broadcast.js';
@@ -57,6 +58,33 @@ describe('provider node proxy persistence', () => {
 
     afterEach(async () => { await fs.rm(tempDir, { recursive: true, force: true }); });
 
+    test.each(['single', 'batch'])('%s manual check reports Sidecar failures without changing account health', async kind => {
+        const errorMessage = 'Kiro sidecar CONNECT_TIMEOUT';
+        const manager = {
+            providerStatus: { [providerType]: nodes.map(node => ({ config: { ...node } })) },
+            _checkProviderHealth: jest.fn(async () => ({ success: null, skipped: true, modelName: 'test', errorMessage })),
+            markProviderHealthy: jest.fn(),
+            markProviderUnhealthy: jest.fn(),
+            markProviderUnhealthyImmediately: jest.fn()
+        };
+        const res = response();
+        if (kind === 'single') {
+            await handleSingleProviderHealthCheck({}, res, config, manager, providerType, nodes[0].uuid);
+            expect(res.body).toMatchObject({ success: true, healthy: null, skipped: true, message: errorMessage });
+        } else {
+            await handleHealthCheck({}, res, config, manager, providerType);
+            expect(res.body).toMatchObject({
+                success: true, successCount: 0, failCount: 0,
+                results: [{ uuid: nodes[1].uuid, success: null, skipped: true, message: errorMessage }]
+            });
+        }
+        expect(manager._checkProviderHealth).toHaveBeenCalledWith(providerType, expect.anything(), { manualRecovery: true });
+        expect(manager.markProviderHealthy).not.toHaveBeenCalled();
+        expect(manager.markProviderUnhealthy).not.toHaveBeenCalled();
+        expect(manager.markProviderUnhealthyImmediately).not.toHaveBeenCalled();
+        expect((await readPools())[providerType]).toEqual(nodes);
+    });
+
     test('adds a trimmed proxy, hides returned credentials, and omits proxy URLs from events', async () => {
         const res = response();
         const manager = { initializeProviderStatus: jest.fn() };
@@ -72,6 +100,28 @@ describe('provider node proxy persistence', () => {
         expect(manager.providerPools[providerType][2].NODE_PROXY_URL).toBe(saved[2].NODE_PROXY_URL);
         expect(broadcastEvent).toHaveBeenCalledTimes(2);
         expect(JSON.stringify(broadcastEvent.mock.calls)).not.toMatch(/NODE_PROXY_URL|proxy-three|\*\*\*\*pass/);
+    });
+
+    test('Kiro proxy fallback opt-out round-trips as a boolean without changing masked proxy credentials', async () => {
+        const proxy = 'socks5://user:secret@proxy-test:1080';
+        const added = response();
+        await handleAddProvider({ body: { providerType, providerConfig: {
+            uuid: 'fixed-ip', NODE_PROXY_URL: proxy, KIRO_PROXY_FALLBACK_DISABLED: 'true'
+        } } }, added, config, null);
+        expect(added.statusCode).toBe(200);
+        expect(added.body.provider.KIRO_PROXY_FALLBACK_DISABLED).toBe(true);
+        const masked = added.body.provider.NODE_PROXY_URL;
+        expect(masked).toContain('[credentials hidden]');
+
+        const updated = response();
+        await handleUpdateProvider({ body: { providerConfig: {
+            NODE_PROXY_URL: masked, KIRO_PROXY_FALLBACK_DISABLED: 'false'
+        } } }, updated, config, null, providerType, 'fixed-ip');
+        expect(updated.statusCode).toBe(200);
+        const saved = (await readPools())[providerType];
+        expect(saved.slice(0, 2)).toEqual(nodes);
+        expect(saved[2]).toMatchObject({ NODE_PROXY_URL: proxy, KIRO_PROXY_FALLBACK_DISABLED: false });
+        expect(invalidateServiceAdapter).toHaveBeenCalledWith(providerType, 'fixed-ip');
     });
 
     test('updates only the selected account, persists on read, and invalidates its adapter', async () => {

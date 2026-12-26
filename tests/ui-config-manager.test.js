@@ -32,6 +32,9 @@ describe('Kiro management form', () => {
             ['kiroRequestTrace', { type: 'checkbox', checked: false, defaultChecked: false, focus: jest.fn() }],
             ['kiroToolStreamMode', { tagName: 'SELECT', value: 'validated', querySelector: () => ({ value: 'validated' }), focus: jest.fn() }],
             ['kiroSidecarConnectMaxRetries', { value: '1', defaultValue: '1', focus: jest.fn() }],
+            ['kiroProxyFallbackEnabled', { type: 'checkbox', checked: false, defaultChecked: false, focus: jest.fn() }],
+            ['kiroProxyFailureThreshold', { value: '3', defaultValue: '3', focus: jest.fn() }],
+            ['kiroProxyCooldownSeconds', { value: '30', defaultValue: '30', focus: jest.fn() }],
             ['kiroFirstEventTimeoutSeconds', { value: '30', defaultValue: '30', focus: jest.fn() }],
             ['kiroStreamIdleTimeoutSeconds', { value: '120', defaultValue: '120', focus: jest.fn() }],
             ['requestMaxRetries', { value: '3' }],
@@ -103,6 +106,7 @@ describe('Kiro management form', () => {
     test('uses defaults for missing settings while retaining an explicitly disabled switch', async () => {
         elements.get('kiroDynamicModels').checked = true;
         elements.get('kiroRequestTrace').checked = true;
+        elements.get('kiroProxyFallbackEnabled').checked = true;
         for (const [id, input] of elements) {
             if (id.startsWith('kiro') && 'value' in input) input.value = '';
         }
@@ -112,6 +116,7 @@ describe('Kiro management form', () => {
             KIRO_DYNAMIC_MODELS: false, KIRO_MODEL_CACHE_TTL_MS: 300000,
             KIRO_REQUEST_API: 'create-response', KIRO_REQUEST_TRACE: false,
             KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1,
+            KIRO_PROXY_FALLBACK_ENABLED: false, KIRO_PROXY_FAILURE_THRESHOLD: 3, KIRO_PROXY_COOLDOWN_MS: 30000,
             KIRO_FIRST_EVENT_TIMEOUT_MS: 30000, KIRO_STREAM_IDLE_TIMEOUT_MS: 120000,
             KIRO_REFRESH_AHEAD_MINUTES: 10, KIRO_REFRESH_JITTER_MS: 30000,
             KIRO_REFRESH_WAIT_TIMEOUT_MS: 15000,
@@ -141,16 +146,36 @@ describe('Kiro management form', () => {
         expect(apiClient.post).toHaveBeenNthCalledWith(2, '/reload-config');
     });
 
+    test('loads proxy fallback settings and saves cooldown seconds as integer milliseconds', async () => {
+        apiClient.get.mockResolvedValue({
+            KIRO_PROXY_FALLBACK_ENABLED: false, KIRO_PROXY_FAILURE_THRESHOLD: 5, KIRO_PROXY_COOLDOWN_MS: 1001
+        });
+        await loadConfiguration();
+        expect(Number(elements.get('kiroProxyFailureThreshold').value)).toBe(5);
+        expect(Number(elements.get('kiroProxyCooldownSeconds').value)).toBe(1.001);
+        elements.get('kiroProxyFallbackEnabled').checked = true;
+        elements.get('kiroProxyFailureThreshold').value = '1';
+        elements.get('kiroProxyCooldownSeconds').value = '0.001';
+        await saveConfiguration();
+        expect(apiClient.post).toHaveBeenNthCalledWith(1, '/config', expect.objectContaining({
+            KIRO_PROXY_FALLBACK_ENABLED: true, KIRO_PROXY_FAILURE_THRESHOLD: 1, KIRO_PROXY_COOLDOWN_MS: 1
+        }));
+        expect(apiClient.post).toHaveBeenNthCalledWith(2, '/reload-config');
+    });
+
     test('each streaming reset changes only its own field and waits for Save', async () => {
         const ids = ['kiroRequestApi', 'kiroToolStreamMode', 'kiroFirstEventTimeoutSeconds',
+            'kiroProxyFallbackEnabled', 'kiroProxyFailureThreshold', 'kiroProxyCooldownSeconds',
             'kiroStreamIdleTimeoutSeconds', 'kiroSidecarConnectMaxRetries', 'kiroRequestTrace'];
         const buttons = ids.map(kiroReset => ({ dataset: { kiroReset } }));
         document.querySelectorAll = selector => selector === '[data-kiro-reset]' ? buttons : [];
         apiClient.get.mockResolvedValue({
             KIRO_REQUEST_API: 'generate-assistant-response', KIRO_TOOL_STREAM_MODE: 'incremental', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 3,
+            KIRO_PROXY_FALLBACK_ENABLED: true, KIRO_PROXY_FAILURE_THRESHOLD: 9, KIRO_PROXY_COOLDOWN_MS: 60000,
             KIRO_FIRST_EVENT_TIMEOUT_MS: 0, KIRO_STREAM_IDLE_TIMEOUT_MS: 45000, KIRO_REQUEST_TRACE: true
         });
         await loadConfiguration();
+        expect(elements.get('kiroProxyFallbackEnabled').checked).toBe(true);
         for (const [index, button] of buttons.entries()) {
             const reset = bindOnce.mock.calls.find(([element]) => element === button)[2];
             reset();
@@ -162,6 +187,7 @@ describe('Kiro management form', () => {
         await saveConfiguration();
         expect(apiClient.post).toHaveBeenCalledWith('/config', expect.objectContaining({
             KIRO_REQUEST_API: 'create-response', KIRO_TOOL_STREAM_MODE: 'validated', KIRO_SIDECAR_CONNECT_MAX_RETRIES: 1,
+            KIRO_PROXY_FALLBACK_ENABLED: false, KIRO_PROXY_FAILURE_THRESHOLD: 3, KIRO_PROXY_COOLDOWN_MS: 30000,
             KIRO_FIRST_EVENT_TIMEOUT_MS: 30000, KIRO_STREAM_IDLE_TIMEOUT_MS: 120000, KIRO_REQUEST_TRACE: false
         }));
     });
@@ -266,6 +292,8 @@ describe('Kiro management form', () => {
         ['kiroFirstEventTimeoutSeconds', ''], ['kiroFirstEventTimeoutSeconds', '-1'],
         ['kiroFirstEventTimeoutSeconds', '0.0001'], ['kiroStreamIdleTimeoutSeconds', '2147483.648'],
         ['kiroSidecarConnectMaxRetries', '-1'], ['kiroSidecarConnectMaxRetries', '0.5'],
+        ['kiroProxyFailureThreshold', '0'], ['kiroProxyFailureThreshold', '1.5'], ['kiroProxyFailureThreshold', '9007199254740992'],
+        ['kiroProxyCooldownSeconds', '0'], ['kiroProxyCooldownSeconds', '0.0001'], ['kiroProxyCooldownSeconds', '2147483.648'],
         ['kiroModelCacheTtlMs', ''], ['kiroModelCacheTtlMs', '-1'], ['kiroModelCacheTtlMs', '1.5'],
         ['kiroRefreshAheadMinutes', '0'], ['kiroRefreshAheadMinutes', 'invalid'],
         ['kiroRefreshJitterMs', '-1'], ['kiroRefreshWaitTimeoutMs', '0'],

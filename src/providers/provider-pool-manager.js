@@ -2685,6 +2685,7 @@ export class ProviderPoolManager {
                 try {
                     // Perform actual health check based on provider type
                     const healthResult = await this._checkProviderHealth(providerType, providerConfig);
+                    if (healthResult?.skipped) continue;
                     
                     if (healthResult === null) {
                         this._log('debug', `Health check for ${this._getDisplayName(providerConfig)} (${providerType}) skipped: Check not implemented.`);
@@ -2795,6 +2796,7 @@ export class ProviderPoolManager {
             try {
                 // Perform health check (health check is based on providerTypes configuration, not per-provider checkHealth flag)
                 const result = await this._checkProviderHealth(providerType, provider.config);
+                if (result.skipped) continue;
                 const checkDuration = Date.now() - providerCheckStart;
                 
                 if (!result.success) {
@@ -2915,7 +2917,7 @@ export class ProviderPoolManager {
      * 
      * @param {string} providerType - The type of the provider.
      * @param {object} providerConfig - The configuration of the provider to check.
-     * @returns {Promise<{success: boolean, modelName: string, errorMessage: string}>} - Health check result object.
+     * @returns {Promise<{success: boolean|null, skipped?: boolean, modelName: string, errorMessage: string}>} - A skipped probe has no verdict.
      */
     async _checkProviderHealth(providerType, providerConfig, options = {}) {
         // Only an explicit management action may probe a suspended/cooling Kiro
@@ -3006,6 +3008,19 @@ export class ProviderPoolManager {
             } catch (error) {
                 clearTimeout(timeoutId);
                 if (error.stopCredentialRetry || (kiroHealthCheck && error.isKiroAccountUnavailable)) throw error;
+                // A local relay failure says nothing about account health. Upstream
+                // 401/403 responses can also set skipErrorCount, so require the Sidecar marker.
+                // The local 15s health deadline can win the race with a 15s
+                // Go proxy handshake. A cancelled check has no account verdict.
+                const probeTimedOut = abortController.signal.aborted && tempConfig.KIRO_SIDECAR_ENABLED
+                    && tempConfig.NODE_PROXY_URL && (error === abortController.signal.reason
+                        || error.name === 'AbortError' || error.code === 'ERR_CANCELED');
+                if (kiroHealthCheck && (error.isKiroSidecarError === true || probeTimedOut)) {
+                    const code = /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code) ? error.code : 'SIDECAR_TRANSPORT_ERROR';
+                    const errorMessage = probeTimedOut ? 'Kiro health check timed out' : `Kiro sidecar ${code}`;
+                    this._log('warn', `[HealthCheck] ${providerType} skipped: ${errorMessage}`);
+                    return { success: null, skipped: true, modelName, errorMessage };
+                }
                 lastError = error;
             }
         }

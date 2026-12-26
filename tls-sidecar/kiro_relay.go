@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+
+	"golang.org/x/net/http2"
 )
 
 var kiroRelayRequests atomic.Uint64
@@ -18,6 +21,17 @@ type proxyStatusError struct{ status int }
 
 func (err *proxyStatusError) Error() string {
 	return fmt.Sprintf("proxy CONNECT rejected (status %d)", err.status)
+}
+
+// Only dialViaProxy can produce this marker. A generic RoundTrip error can
+// occur after sending a request on an existing H1 or H2 connection.
+type proxyDialError struct{ error }
+
+func (err *proxyDialError) Unwrap() error { return err.error }
+
+func isProxyDialFailure(err error) bool {
+	var dial *proxyDialError
+	return errors.As(err, &dial) && !errors.Is(err, context.Canceled)
 }
 
 // The dedicated endpoint has explicit local/upstream markers. The generic
@@ -31,16 +45,32 @@ func handleKiroProxy(w http.ResponseWriter, r *http.Request) {
 	proxyRequest(w, r, true)
 }
 
-func writeProxyError(w http.ResponseWriter, kiro bool, status int, code string, _ error) {
+func writeProxyError(w http.ResponseWriter, kiro bool, status int, code string, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	if kiro {
 		w.Header().Set("X-Kiro-Protocol-Version", "1")
 		w.Header().Set("X-Kiro-Response-Source", "sidecar")
 		w.Header().Set("X-Kiro-Error-Code", code)
+		switch code {
+		case "CONNECT_TIMEOUT", "DNS_ERROR", "PROXY_CONNECT_ERROR":
+			if isProxyDialFailure(err) {
+				w.Header().Set("X-Kiro-Before-Send", "1")
+			}
+		}
 	}
 	w.WriteHeader(status)
 	// Never return an error string containing URLs or proxy credentials.
 	json.NewEncoder(w).Encode(map[string]string{"error": code, "source": "sidecar", "code": code})
+}
+
+func classifyKiroRelayError(err error, proxied bool) string {
+	// HTTP/2 REFUSED_STREAM explicitly guarantees that the peer did not
+	// process this stream. A reset, EOF or other stream error does not.
+	var streamErr http2.StreamError
+	if errors.As(err, &streamErr) && streamErr.Code == http2.ErrCodeRefusedStream {
+		return "UPSTREAM_STREAM_REFUSED"
+	}
+	return classifyProxyError(err, proxied && isProxyDialFailure(err))
 }
 
 func classifyProxyError(err error, proxied bool) string {
@@ -53,7 +83,8 @@ func classifyProxyError(err error, proxied bool) string {
 	detail := strings.ToLower(err.Error())
 	switch {
 	case errors.As(err, &proxyStatus) && proxyStatus.status == http.StatusProxyAuthRequired,
-		strings.Contains(detail, "authentication failed"), strings.Contains(detail, "username/password authentication"):
+		strings.Contains(detail, "authentication failed"), strings.Contains(detail, "username/password authentication"),
+		strings.Contains(detail, "authentication method"), strings.Contains(detail, "invalid username/password"):
 		return "PROXY_AUTH_FAILED"
 	case errors.As(err, &unknown), errors.As(err, &hostname), errors.As(err, &invalid), strings.Contains(detail, "certificate"), strings.Contains(detail, "tls handshake"):
 		return "TLS_ERROR"

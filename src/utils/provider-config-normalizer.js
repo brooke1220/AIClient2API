@@ -7,7 +7,8 @@ const PROVIDER_STRING_ARRAY_CONFIG_FIELDS = [
 ];
 
 const PROVIDER_BOOLEAN_CONFIG_FIELDS = [
-    'TLS_SIDECAR_ENABLED'
+    'TLS_SIDECAR_ENABLED',
+    'KIRO_PROXY_FALLBACK_DISABLED'
 ];
 
 function normalizeStringArrayConfigValue(value) {

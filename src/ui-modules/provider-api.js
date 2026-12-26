@@ -219,6 +219,13 @@ async function runProviderHealthCheck(providerPoolManager, providerType, provide
             checkModelName
         }, ...(isKiroProviderType(providerType) ? [{ manualRecovery: true }] : []));
 
+        if (healthResult.skipped) {
+            return {
+                uuid: providerConfig.uuid, success: null, healthy: null, skipped: true,
+                modelName: healthResult.modelName, message: healthResult.errorMessage
+            };
+        }
+
         if (healthResult.success) {
             providerPoolManager.markProviderHealthy(providerType, providerConfig, false, healthResult.modelName,
                 ...(isKiroProviderType(providerType) ? [{ manualRecovery: true, kiroRecoverySnapshot: healthResult.kiroRecoverySnapshot }] : []));
@@ -1284,6 +1291,13 @@ export async function handleHealthCheck(req, res, currentConfig, providerPoolMan
              try {
                 const healthResult = await providerPoolManager._checkProviderHealth(providerType, providerConfig,
                     ...(isKiroProviderType(providerType) ? [{ manualRecovery: true }] : []));
+                if (healthResult.skipped) {
+                    results.push({
+                        uuid: providerConfig.uuid, success: null, skipped: true,
+                        modelName: healthResult.modelName, message: healthResult.errorMessage
+                    });
+                    continue;
+                }
                 
                 if (healthResult.success) {
                     providerPoolManager.markProviderHealthy(providerType, providerConfig, false, healthResult.modelName,
@@ -1450,6 +1464,7 @@ export async function handleSingleProviderHealthCheck(req, res, currentConfig, p
             providerType,
             uuid: providerUuid,
             healthy: result.healthy,
+            ...(result.healthy === null ? { skipped: true } : {}),
             modelName: result.modelName || null,
             message: result.message,
             isAuthError: result.isAuthError || false
