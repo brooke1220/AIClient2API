@@ -9,8 +9,9 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
-      - "8085-8087:8085-8087"
-      - "1455:1455"
+      - "127.0.0.1:${GEMINI_CALLBACK_PORT:-8085}:8085"
+      - "8086-8087:8086-8087"
+      - "127.0.0.1:${CODEX_CALLBACK_PORT:-1455}:1455"
       - "56121:56121"
       - "19876-19880:19876-19880"
     volumes:
@@ -19,6 +20,8 @@ services:
       - ../plugins:/app/src/plugins-user
     environment:
       - ARGS=
+      - GEMINI_CALLBACK_PORT=${GEMINI_CALLBACK_PORT:-8085}
+      - CODEX_CALLBACK_PORT=${CODEX_CALLBACK_PORT:-1455}
     healthcheck:
       test: ["CMD", "node", "healthcheck.js"]
       interval: 30s

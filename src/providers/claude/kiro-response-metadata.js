@@ -4,6 +4,7 @@ export function readKiroTokenUsage(value) {
     const result = {};
     for (const [source, target] of [
         ['uncachedInputTokens', 'input_tokens'], ['outputTokens', 'output_tokens'],
+        ['reasoningTokens', 'reasoning_tokens'],
         ['cacheReadInputTokens', 'cache_read_input_tokens'], ['cacheWriteInputTokens', 'cache_creation_input_tokens']
     ]) {
         if (Number.isSafeInteger(value[source]) && value[source] >= 0) result[target] = value[source];

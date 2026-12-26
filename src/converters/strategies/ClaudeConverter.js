@@ -18,6 +18,7 @@ import {
     getOpenAIDefaultMaxTokens
 } from '../utils.js';
 import {MODEL_PROTOCOL_PREFIX} from '../../utils/common.js';
+import { KIRO_USAGE_DETAILS, copyKiroUsageDetails } from '../../providers/claude/kiro-cache-usage.js';
 
 /**
  * Claude转换器类
@@ -45,6 +46,11 @@ function getClaudeTokenUsage(usage) {
         outputTokens: count(usage?.output_tokens),
         cachedTokens
     };
+}
+
+function getClaudeReasoningTokens(usage) {
+    const value = usage?.[KIRO_USAGE_DETAILS]?.reasoningTokens;
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function getClaudeCreditUsage(usage) {
@@ -373,6 +379,7 @@ export class ClaudeConverter extends BaseConverter {
      */
     toOpenAIResponse(claudeResponse, model) {
         const { inputTokens, outputTokens, cachedTokens } = getClaudeTokenUsage(claudeResponse?.usage);
+        const reasoningTokens = getClaudeReasoningTokens(claudeResponse?.usage);
         if (!claudeResponse || !claudeResponse.content || claudeResponse.content.length === 0) {
             return {
                 id: `chatcmpl-${uuidv4()}`,
@@ -393,6 +400,7 @@ export class ClaudeConverter extends BaseConverter {
                     ...getClaudeCreditUsage(claudeResponse?.usage),
                     total_tokens: inputTokens + outputTokens,
                     cached_tokens: cachedTokens,
+                    ...(reasoningTokens !== undefined && { completion_tokens_details: { reasoning_tokens: reasoningTokens } }),
                     prompt_tokens_details: {
                         cached_tokens: cachedTokens
                     }
@@ -484,6 +492,7 @@ export class ClaudeConverter extends BaseConverter {
                 total_tokens: inputTokens + outputTokens,
                 ...getClaudeCreditUsage(claudeResponse.usage),
                 cached_tokens: cachedTokens,
+                ...(reasoningTokens !== undefined && { completion_tokens_details: { reasoning_tokens: reasoningTokens } }),
                 prompt_tokens_details: {
                     cached_tokens: cachedTokens
                 }
@@ -507,6 +516,8 @@ export class ClaudeConverter extends BaseConverter {
         ].includes(claudeChunk.type)) return null;
 
         if (claudeChunk.type === 'message_start' || !this.openAIStreamStates.has(stateKey)) {
+            const initialUsage = { ...claudeChunk.message?.usage };
+            copyKiroUsageDetails(claudeChunk.message?.usage, initialUsage);
             this.openAIStreamStates.set(stateKey, {
                 chunkId: `chatcmpl-${uuidv4()}`,
                 created: Math.floor(Date.now() / 1000),
@@ -514,7 +525,7 @@ export class ClaudeConverter extends BaseConverter {
                 toolIndexes: new Map(),
                 toolArguments: new Map(),
                 finishSent: false,
-                usage: { ...claudeChunk.message?.usage }
+                usage: initialUsage
             });
         }
         const state = this.openAIStreamStates.get(stateKey);
@@ -726,13 +737,16 @@ export class ClaudeConverter extends BaseConverter {
 
             if (claudeChunk.usage) {
                 Object.assign(state.usage, claudeChunk.usage);
+                copyKiroUsageDetails(claudeChunk.usage, state.usage);
                 const { inputTokens, outputTokens, cachedTokens } = getClaudeTokenUsage(state.usage);
+                const reasoningTokens = getClaudeReasoningTokens(state.usage);
                 chunk.usage = {
                     prompt_tokens: inputTokens,
                     completion_tokens: outputTokens,
                     total_tokens: inputTokens + outputTokens,
                     ...getClaudeCreditUsage(state.usage),
                     cached_tokens: cachedTokens,
+                    ...(reasoningTokens !== undefined && { completion_tokens_details: { reasoning_tokens: reasoningTokens } }),
                     prompt_tokens_details: {
                         cached_tokens: cachedTokens
                     }
@@ -1891,6 +1905,8 @@ export class ClaudeConverter extends BaseConverter {
             model: model || message?.model || 'unknown',
             content: []
         }, model || message?.model || 'unknown');
+        const usage = { ...message?.usage };
+        copyKiroUsageDetails(message?.usage, usage);
         return {
             template: { ...template, instructions: null, completed_at: null, output: [], usage: null, status: 'in_progress' },
             sequenceNumber: 0,
@@ -1898,7 +1914,7 @@ export class ClaudeConverter extends BaseConverter {
             blocks: new Map(),
             currentText: null,
             currentReasoning: null,
-            usage: { ...message?.usage },
+            usage,
             stopReason: null
         };
     }
@@ -2104,6 +2120,7 @@ export class ClaudeConverter extends BaseConverter {
      */
     toOpenAIResponsesResponse(claudeResponse, model) {
         const { inputTokens, outputTokens, cachedTokens } = getClaudeTokenUsage(claudeResponse.usage);
+        const reasoningTokens = getClaudeReasoningTokens(claudeResponse.usage);
         const output = [];
         const messageContent = [];
         const reasoningSummary = [];
@@ -2200,9 +2217,7 @@ export class ClaudeConverter extends BaseConverter {
                     cached_tokens: cachedTokens
                 },
                 output_tokens: outputTokens,
-                output_tokens_details: {
-                    reasoning_tokens: 0
-                },
+                ...(reasoningTokens !== undefined && { output_tokens_details: { reasoning_tokens: reasoningTokens } }),
                 total_tokens: inputTokens + outputTokens
             },
             user: null
@@ -2295,11 +2310,13 @@ export class ClaudeConverter extends BaseConverter {
             }
         } else if (claudeChunk.type === 'message_delta') {
             Object.assign(state.usage, claudeChunk.usage);
+            copyKiroUsageDetails(claudeChunk.usage, state.usage);
             state.stopReason = claudeChunk.delta?.stop_reason || state.stopReason;
         } else if (claudeChunk.type === 'message_stop') {
             for (const entry of state.items) this._finishOpenAIResponsesItem(state, entry, emit);
             const incomplete = ['max_tokens', 'refusal'].includes(state.stopReason);
             const { inputTokens, outputTokens, cachedTokens } = getClaudeTokenUsage(state.usage);
+            const reasoningTokens = getClaudeReasoningTokens(state.usage);
             emit({
                 type: incomplete ? 'response.incomplete' : 'response.completed',
                 response: {
@@ -2313,7 +2330,7 @@ export class ClaudeConverter extends BaseConverter {
                         ...getClaudeCreditUsage(state.usage),
                         input_tokens_details: { cached_tokens: cachedTokens },
                         output_tokens: outputTokens,
-                        output_tokens_details: { reasoning_tokens: 0 },
+                        ...(reasoningTokens !== undefined && { output_tokens_details: { reasoning_tokens: reasoningTokens } }),
                         total_tokens: inputTokens + outputTokens
                     }
                 }

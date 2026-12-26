@@ -8,6 +8,7 @@ import { broadcastEvent } from '../services/ui-manager.js';
 import { autoLinkProviderConfigs } from '../services/service-manager.js';
 import { CONFIG } from '../core/config-manager.js';
 import { getGoogleAuthProxyConfig } from '../utils/proxy-utils.js';
+import { NETWORK } from '../utils/constants.js';
 
 /**
  * OAuth 提供商配置
@@ -16,7 +17,7 @@ const OAUTH_PROVIDERS = {
     'gemini-cli-oauth': {
         clientId: '681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com',
         clientSecret: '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',
-        port: 8085,
+        port: NETWORK.GEMINI_CLI_CALLBACK_PORT,
         credentialsDir: '.gemini',
         credentialsFile: 'oauth_creds.json',
         scope: ['https://www.googleapis.com/auth/cloud-platform', 'https://www.googleapis.com/auth/userinfo.email'],
@@ -171,10 +172,11 @@ async function closeActiveServer(provider, port = null) {
  * @param {OAuth2Client} authClient - OAuth2 客户端
  * @param {string} credPath - 凭据保存路径
  * @param {string} provider - 提供商标识
+ * @param {number} port - Local listener port, independent of the browser's redirect port.
+ * @param {Object} options - Credential storage options.
  * @returns {Promise<http.Server>} HTTP 服务器实例
  */
-async function createOAuthCallbackServer(config, redirectUri, authClient, credPath, provider, options = {}) {
-    const port = parseInt(options.port) || config.port;
+async function createOAuthCallbackServer(config, redirectUri, authClient, credPath, provider, port, options = {}) {
     // 先关闭该提供商之前可能运行的所有服务器，或该端口上的旧服务器
     await closeActiveServer(provider, port);
     
@@ -199,7 +201,7 @@ async function createOAuthCallbackServer(config, redirectUri, authClient, credPa
                 
                 if (code) {
                     clearPollTimer();
-                    logger.info(`${config.logPrefix} 收到来自 Google 的成功回调: ${req.url}`);
+                    logger.info(`${config.logPrefix} 收到来自 Google 的成功回调`);
                     
                     try {
                         const { tokens } = await authClient.getToken(code);
@@ -340,7 +342,14 @@ async function handleGoogleOAuth(providerKey, currentConfig, options = {}) {
         throw new Error(`未知的提供商: ${providerKey}`);
     }
     
-    const port = parseInt(options.port) || config.port;
+    // Only the browser uses the published port. Standalone listeners follow the UI port.
+    const publishedPort = providerKey === 'gemini-cli-oauth' && process.env.GEMINI_CALLBACK_PORT;
+    const requestedPort = options.port ?? (publishedPort || config.port);
+    const port = Number(requestedPort);
+    if (!/^\d{1,5}$/.test(String(requestedPort)) || port < NETWORK.MIN_PORT || port > NETWORK.MAX_PORT) {
+        throw new Error('Google 回调端口必须是 1 到 65535 之间的整数');
+    }
+    const listenPort = publishedPort ? config.port : port;
     const host = 'localhost';
     const redirectUri = `http://${host}:${port}`;
 
@@ -371,7 +380,7 @@ async function handleGoogleOAuth(providerKey, currentConfig, options = {}) {
     const credPath = path.join(os.homedir(), config.credentialsDir, config.credentialsFile);
     
     try {
-        await createOAuthCallbackServer(config, redirectUri, authClient, credPath, providerKey, options);
+        await createOAuthCallbackServer(config, redirectUri, authClient, credPath, providerKey, listenPort, options);
     } catch (error) {
         throw new Error(`启动回调服务器失败: ${error.message}`);
     }
@@ -379,10 +388,10 @@ async function handleGoogleOAuth(providerKey, currentConfig, options = {}) {
     return {
         authUrl,
         authInfo: {
+            ...options,
             provider: providerKey,
-            redirectUri: redirectUri,
-            port: port,
-            ...options
+            redirectUri,
+            port
         }
     };
 }

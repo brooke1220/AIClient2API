@@ -74,7 +74,7 @@ function dynamicModelRequestFields(model, modelInfo, thinking, outputConfig, rea
     let effort;
     if (disabled && path === 'reasoning' && !modelInfo.thinkingToggleable) {
         if (supported.has('none')) effort = 'none';
-    } else if (requested !== 'none' && (requested || thinkingActive)) {
+    } else if (requested !== 'none' && (requested || thinkingActive || GROK_EFFORT_MODELS.has(model))) {
         // Enum order is not a ranking. Leave unknown defaults up to the server.
         const localDefault = GROK_EFFORT_MODELS.has(model) || GPT_EFFORT_MODELS.has(model) ? 'high'
             : CLAUDE_EFFORT_LEVELS.has(model) ? 'medium' : '';
@@ -131,9 +131,9 @@ export function buildKiroAdditionalModelRequestFields(model, thinking, outputCon
             effort = 'none';
         } else if (explicitEffort) {
             effort = GROK_EFFORT_LEVELS.has(explicitEffort) ? explicitEffort : 'high';
-        } else if (type === 'enabled' || type === 'adaptive') {
-            // Kiro's Grok 4.7 picker shows `Default: High` when no slider
-            // value is supplied. Match that editor default for API callers.
+        } else if (type === 'enabled' || type === 'adaptive' || !type) {
+            // Kiro's Grok 4.7 picker defaults to High. Keep that default for
+            // API callers even when they omit the thinking object entirely.
             effort = 'high';
         }
 

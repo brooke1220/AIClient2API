@@ -376,6 +376,15 @@ mkdir -p configs plugins
 docker compose -f docker/docker-compose.build.yml up -d --build
 ```
 
+源码构建版可在 `docker/.env` 中配置本机 OAuth 回调端口。Compose 会同步更新本机端口映射和授权链接，容器内 Codex 和 Gemini CLI 仍分别监听 `1455` 和 `8085`，Antigravity 继续使用 `8086`。例如：
+
+```dotenv
+CODEX_CALLBACK_PORT=11455
+GEMINI_CALLBACK_PORT=18085
+```
+
+未设置时，本机端口与容器内端口相同。仅修改端口后，运行 `docker compose -f docker/docker-compose.build.yml up -d` 即可。授权窗口中手动指定的端口只影响本次回调地址，不会修改 Docker 映射。
+
 默认配置挂载 `docker/configs`、`docker/plugins`；源码构建配置挂载仓库根目录的 `configs`、`plugins`。从旧部署切换时，先备份原目录，并将配置和凭据迁移到目标目录，或修改挂载路径指向原目录。请勿用空目录覆盖原有账号配置。
 
 #### 1. 运行启动脚本
@@ -607,7 +616,7 @@ Claude 强度来源的优先级为 `reasoning_effort` > `output_config.effort` >
 1. **生成授权**：在 Web UI 的"提供商池"或"配置管理"页面，点击 Codex 的"生成授权"按钮
 2. **浏览器登录**：系统将打开 OpenAI Codex 授权页面，完成 OAuth 登录
 3. **自动保存**：授权成功后，系统会自动保存 Codex 的 OAuth 凭据文件
-4. **回调端口**：确保 OAuth 回调端口 `1455` 未被占用
+4. **回调端口**：确保 OAuth 回调端口（默认 `1455`，源码构建版可用 `CODEX_CALLBACK_PORT` 设置）未被占用
 5. **图像 Helper 模型**：`gpt-image-2` / `gpt-image-2-fast` 会通过支持 `image_generation` 工具的 Codex 主模型生图。可在 `configs/config.json` 全局设置 `"CODEX_IMAGE_HELPER_MODEL": "gpt-5.6-sol"`，也可在 `configs/provider_pools.json` 的单个 Codex 节点中设置同名字段进行覆盖（节点配置优先）。该值必须是账号可用且支持 `image_generation` 的主模型，不能使用 `gpt-image-*`；留空或非字符串值会回退到 `gpt-5.6-sol`。
 
 #### Grok CLI OAuth 配置

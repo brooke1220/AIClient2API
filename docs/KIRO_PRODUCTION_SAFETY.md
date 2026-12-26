@@ -11,7 +11,7 @@
 - 后台计数器复用一个线程和分词器，活动及排队任务合计最多 32 个、文本合计最多 32 Mi UTF-16 字符，活动任务期限 15 秒。线程不可用、任务超限或超时，使用原有长度估算并记录限频警告，不回到主线程同步分词；该退化结果仍属于本地估算。取消排队任务会释放文本，取消活动任务会停止对应线程，队列中的其它请求交给替代线程。退出服务时清理任务和线程。缓存前缀剖面的计数仍使用原有独立的有界哈希记忆。
 - `[Kiro Timing] Background input estimate` 记录后台输入计数的墙钟耗时，包含等待线程的时间；`[Kiro Stream] Upstream headers` 中的 `header hook` 仅表示兼容观察钩子的耗时，不再代表输入计数。`[Kiro Timing] Request body` 记录接收字节数、chunk 数、首片与结束的相对时间，以及拼接/解码、JSON 解析耗时；首片与结束均相对开始读取计算，原 `Request preparation.body` 总指标保留。这些值可区分接收等待与本地解析，但不能直接等同网络上传耗时。
 - thinking 兼容标签只保留可能构成未完成标签的尾部及相邻引号，不再固定积压末尾 10–11 个字符；短正文和短思考片段无需等待下一段或 EOF。跨片段的标签、引用标签和 CRLF 分隔符仍保留语义；片段末尾的反斜杠留到下一段，跨片段的 `\n` 转义仍解码为换行。
-- 原生 `metadataEvent.tokenUsage` 的非缓存输入、输出、缓存读取和缓存写入分别映射到 Claude 用量字段。同一调用的重复快照取最新有效值，不累加；缺失或非法字段保留已知值或原有估算。OpenAI/Responses 输入总数包含缓存读取和写入，缓存读取仍单独列出。
+- 原生 `metadataEvent.tokenUsage` 的非缓存输入、输出、缓存读取和缓存写入分别映射到 Claude 用量字段。同一调用的重复快照取最新有效值，不累加；缺失或非法字段保留已知值或原有估算。CreateResponse 若提供 `output_tokens_details.reasoning_tokens`，会透传到 OpenAI `completion_tokens_details` 和 Responses `output_tokens_details`；缺失时省略该字段，不补零。OpenAI/Responses 输入总数包含缓存读取和写入，缓存读取仍单独列出。
 - `CONTENT_FILTERED` 输出明确的拒答与 `stop_reason=refusal`，不会作为损坏流重试。原生思考签名和隐藏思考内容在 Claude 流式与非流式响应中保留；OpenAI Chat 使用 `finish_reason=content_filter`，Responses 使用 `incomplete_details.reason=content_filter`。
 - `meteringEvent` 的 `usage` 是本次调用的 credit 用量快照，不是 token。Claude、OpenAI Chat 和 Responses 的最终 `usage` 通过 `credit_usage`、`credit_unit` 和可选 `credit_unit_plural` 扩展字段返回最近一次有效值，不累加重复快照。
 - 显式模型不可用返回 503；上游错误地以 5xx 返回的明确请求格式错误转为 400；明确网关超时转为 504；请求体超过上游阈值转为 413。这些情况不会处罚账号或触发凭证切换。未知 5xx 保留原有恢复策略。
@@ -71,6 +71,8 @@
 开启“Kiro 请求追踪”（`KIRO_REQUEST_TRACE`，默认关闭）并将日志级别设为 `info` 或 `debug` 后，可在“实时日志”中查看后续请求的 `[Kiro Trace]`。排查工具参数延迟时，在同一条 `[Kiro Tool Trace]` 中对照 `firstArgsMs` 和 `firstWriteMs`，确认上游首段参数到达后等待了多久才写给客户端。
 
 `[Kiro Trace]` 的 `featureConfig` 区分首次查询或已过期（`miss`）、共享查询（`pending`）、命中（`hit`）、提前更新（`refresh`）、失败退避（`backoff`）和独立字段被拒（`rejected`）。`featureCheckMs` 计量检查缓存和启动探测的同步开销，`queueMs` 计量排队耗时，`dispatchMs` 是开始向上游发送生成请求时距请求起点的时间。实际发起的探测完成后另记 `[Kiro Feature]`，用 `requestId` 和 `attempt` 关联发起请求。它的 `durationMs` 可以和生成重叠，无法直接加到首字耗时上。
+
+CreateResponse 的 `[Kiro Trace]` 还记录 `wireInstructionsChars` 与 `wireInputTextChars`，用于对照本地序列化的文本规模。它们只记录字符数，不记录提示词、工具内容或图片数据，不能代替上游实际计量。
 
 | 配置 | 默认值 | 说明 |
 | --- | ---: | --- |

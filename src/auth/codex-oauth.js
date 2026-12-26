@@ -17,7 +17,6 @@ const CODEX_OAUTH_CONFIG = {
     clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
     authUrl: 'https://auth.openai.com/oauth/authorize',
     tokenUrl: 'https://auth.openai.com/oauth/token',
-    redirectUri: 'http://localhost:1455/auth/callback',
     port: 1455,
     scopes: 'openid email profile offline_access',
     logPrefix: '[Codex Auth]'
@@ -84,8 +83,10 @@ async function closeActiveServer(provider, port = null) {
  * 实现 OAuth2 + PKCE 流程
  */
 class CodexAuth {
-    constructor(config) {
+    constructor(config, redirectPort = CODEX_OAUTH_CONFIG.port) {
         this.config = config;
+        // Keep the browser-facing URI fixed for this login, including the token exchange.
+        this.redirectUri = `http://localhost:${redirectPort}/auth/callback`;
         
         // 配置代理支持
         const axiosConfig = { timeout: 30000 };
@@ -136,7 +137,7 @@ class CodexAuth {
         const authUrl = new URL(CODEX_OAUTH_CONFIG.authUrl);
         authUrl.searchParams.set('client_id', CODEX_OAUTH_CONFIG.clientId);
         authUrl.searchParams.set('response_type', 'code');
-        authUrl.searchParams.set('redirect_uri', CODEX_OAUTH_CONFIG.redirectUri);
+        authUrl.searchParams.set('redirect_uri', this.redirectUri);
         authUrl.searchParams.set('scope', CODEX_OAUTH_CONFIG.scopes);
         authUrl.searchParams.set('state', state);
         authUrl.searchParams.set('code_challenge', pkce.challenge);
@@ -224,7 +225,7 @@ class CodexAuth {
         const authUrl = new URL(CODEX_OAUTH_CONFIG.authUrl);
         authUrl.searchParams.set('client_id', CODEX_OAUTH_CONFIG.clientId);
         authUrl.searchParams.set('response_type', 'code');
-        authUrl.searchParams.set('redirect_uri', CODEX_OAUTH_CONFIG.redirectUri);
+        authUrl.searchParams.set('redirect_uri', this.redirectUri);
         authUrl.searchParams.set('scope', CODEX_OAUTH_CONFIG.scopes);
         authUrl.searchParams.set('state', state);
         authUrl.searchParams.set('code_challenge', pkce.challenge);
@@ -415,7 +416,7 @@ class CodexAuth {
                     grant_type: 'authorization_code',
                     client_id: CODEX_OAUTH_CONFIG.clientId,
                     code: code,
-                    redirect_uri: CODEX_OAUTH_CONFIG.redirectUri,
+                    redirect_uri: this.redirectUri,
                     code_verifier: codeVerifier
                 }).toString(),
                 {
@@ -891,9 +892,14 @@ export async function refreshCodexTokensWithRetry(refreshToken, config = {}, max
  * @returns {Promise<Object>} 返回认证结果
  */
 export async function handleCodexOAuth(currentConfig, options = {}) {
-    const auth = new CodexAuth(currentConfig);
-
     try {
+        // Docker forwards the published port to the fixed listener inside the container.
+        const port = options.port ?? (process.env.CODEX_CALLBACK_PORT || CODEX_OAUTH_CONFIG.port);
+        if (!/^\d{1,5}$/.test(String(port)) || Number(port) < 1 || Number(port) > 65535) {
+            throw new Error('Invalid Codex callback port. Expected a port between 1 and 65535.');
+        }
+        const redirectPort = Number(port);
+        const auth = new CodexAuth(currentConfig, redirectPort);
         logger.info('[Codex Auth] Generating OAuth URL...');
 
         // 清理所有旧的会话和服务器
@@ -1041,8 +1047,8 @@ export async function handleCodexOAuth(currentConfig, options = {}) {
                 provider: 'openai-codex-oauth',
                 method: 'oauth2-pkce',
                 sessionId: sessionId,
-                redirectUri: CODEX_OAUTH_CONFIG.redirectUri,
-                port: CODEX_OAUTH_CONFIG.port,
+                redirectUri: auth.redirectUri,
+                port: redirectPort,
                 instructions: [
                     '1. 点击下方按钮在浏览器中打开授权链接',
                     '2. 使用您的 OpenAI 账户登录',

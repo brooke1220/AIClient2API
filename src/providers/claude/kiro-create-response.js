@@ -143,6 +143,7 @@ function readUsage(usage) {
         ...(inputTokens !== undefined && { usage: { inputTokens } }),
         tokenUsage: {
             outputTokens: count(usage?.output_tokens),
+            reasoningTokens: count(usage?.output_tokens_details?.reasoning_tokens),
             cacheReadInputTokens: count(usage?.input_tokens_details?.cached_tokens),
             cacheWriteInputTokens: count(usage?.input_tokens_details?.cache_creation_tokens)
         }

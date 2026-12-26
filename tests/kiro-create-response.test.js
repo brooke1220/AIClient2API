@@ -8,7 +8,9 @@ import logger from '../src/utils/logger.js';
 import '../src/converters/register-converters.js';
 import { convertData } from '../src/convert/convert.js';
 import { KiroApiService } from '../src/providers/claude/claude-kiro.js';
+import { ClaudeConverter } from '../src/converters/strategies/ClaudeConverter.js';
 import { KiroCreateResponseStream, placeCreateResponseInstructionsInInput } from '../src/providers/claude/kiro-create-response.js';
+import { KIRO_USAGE_DETAILS } from '../src/providers/claude/kiro-cache-usage.js';
 import { createKiroSessionContext } from '../src/providers/claude/kiro-session.js';
 import { bounded, collect, missingAssistantTurn, service, systemFieldFeatureKey, warmInstructionsFlag } from './helpers/kiro-safety-fixtures.js';
 
@@ -98,6 +100,8 @@ test('OAuth sends CreateResponse with independent instructions, history, tools a
     expect(summary).toContain('"operation":"CreateResponse"');
     expect(summary).toContain('"wireEffort":"xhigh"');
     expect(summary).toContain('"featureConfig":"hit"');
+    expect(summary).toMatch(/"wireInstructionsChars":\d+/);
+    expect(summary).toMatch(/"wireInputTextChars":\d+/);
     expect(summary).not.toContain('system-one');
     expect(summary).not.toContain('mock-signature');
 });
@@ -119,6 +123,40 @@ test('CreateResponse converts supported Kiro document attachments into input_fil
         { type: 'input_text', text: 'Summarize this file' },
         { type: 'input_file', filename: 'notes.md', file_data: `data:text/markdown;base64,${fileData}` }
     ] }]);
+});
+
+test.each([0, 11])('CreateResponse reasoning usage %s is forwarded when reported', async reasoningTokens => {
+    const withReasoning = event('response.completed', { response: { status: 'completed', usage: {
+        input_tokens: 120, input_tokens_details: { cached_tokens: 100 }, output_tokens: 19,
+        output_tokens_details: { reasoning_tokens: reasoningTokens }
+    } } });
+    const { value } = backend(event('response.output_text.delta', { delta: 'answer' }), withReasoning);
+    const request = { messages: [{ role: 'user', content: 'hello' }] };
+    const result = await value.generateContent(model, request);
+    expect(result.usage[KIRO_USAGE_DETAILS]).toMatchObject({ reasoningTokens });
+    expect(result.usage).not.toHaveProperty('reasoning_tokens');
+
+    const converter = new ClaudeConverter();
+    expect(converter.convertResponse(result, 'openaiResponses', model).usage.output_tokens_details)
+        .toEqual({ reasoning_tokens: reasoningTokens });
+    expect(converter.convertResponse(result, 'openai', model).usage.completion_tokens_details)
+        .toEqual({ reasoning_tokens: reasoningTokens });
+
+    const stream = await collect(value.generateContentStream(model, request));
+    const chunks = stream.flatMap(chunk => {
+        const converted = converter.convertStreamChunk(chunk, 'openaiResponses', model, 'reasoning-usage');
+        return converted ? Array.isArray(converted) ? converted : [converted] : [];
+    });
+    expect(chunks.find(chunk => chunk.type === 'response.completed')?.response.usage.output_tokens_details)
+        .toEqual({ reasoning_tokens: reasoningTokens });
+});
+
+test('CreateResponse does not fabricate a zero reasoning count when upstream omits it', async () => {
+    const { value } = backend(event('response.output_text.delta', { delta: 'answer' }), completed);
+    const result = await value.generateContent(model, { messages: [{ role: 'user', content: 'hello' }] });
+    expect(result.usage[KIRO_USAGE_DETAILS]).not.toHaveProperty('reasoningTokens');
+    const converted = new ClaudeConverter().convertResponse(result, 'openaiResponses', model);
+    expect(converted.usage).not.toHaveProperty('output_tokens_details');
 });
 
 test.each([

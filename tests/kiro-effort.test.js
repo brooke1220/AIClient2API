@@ -98,6 +98,7 @@ describe('Kiro Claude effort mapping preserves every supported request source', 
     });
     test('Grok 4.7 follows Kiro editor Default: High when effort is omitted', () => {
         expect(fields({ type: 'adaptive' }, null, null, 'grok-4.7')).toEqual({ reasoning: { effort: 'high' } });
+        expect(fields(null, null, null, 'grok-4.7')).toEqual({ reasoning: { effort: 'high' } });
     });
     test('Grok 4.7 disabled thinking uses Kiro reasoning none', () => {
         expect(fields({ type: 'disabled' }, null, null, 'grok-4.7')).toEqual({ reasoning: { effort: 'none' } });
@@ -149,6 +150,7 @@ describe('discovered Kiro model request schemas', () => {
         expect(build(['high', 'low'], null, 'none')).toBeUndefined();
         expect(build(['high', 'low'], null, 'max')).toEqual({ reasoning: { effort: 'high' } });
         expect(build(['high', 'low', 'max'], { type: 'adaptive' })).toEqual({ reasoning: { effort: 'high' } });
+        expect(build(['high', 'low'], null)).toEqual({ reasoning: { effort: 'high' } });
     });
 
     test('a toggle-only schema works independently of effort', () => {

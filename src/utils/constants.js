@@ -33,6 +33,7 @@ export const NETWORK = {
     MAX_PORT: 65535,
     // 默认服务器端口
     DEFAULT_PORT: 3000,
+    GEMINI_CLI_CALLBACK_PORT: 8085,
     // 默认超时时间（毫秒）
     DEFAULT_TIMEOUT: 120000
 };

@@ -1,4 +1,5 @@
 import { getRequestBody } from '../utils/common.js';
+import { NETWORK } from '../utils/constants.js';
 import logger from '../utils/logger.js';
 import {
     handleGeminiCliOAuth,
@@ -120,7 +121,6 @@ export async function handleManualOAuthCallback(req, res) {
         }
 
         logger.info(`[OAuth Manual Callback] Processing manual callback for ${provider}`);
-        logger.info(`[OAuth Manual Callback] Callback URL: ${callbackUrl}`);
 
         // 解析回调URL
         const url = new URL(callbackUrl);
@@ -162,9 +162,13 @@ export async function handleManualOAuthCallback(req, res) {
         const localUrl = new URL(callbackUrl);
         localUrl.hostname = 'localhost';
         localUrl.protocol = 'http:';
+        if (provider === 'gemini-cli-oauth' && process.env.GEMINI_CALLBACK_PORT) {
+            // Manual callbacks originate inside the container and bypass the host mapping.
+            localUrl.hostname = '127.0.0.1';
+            localUrl.port = String(NETWORK.GEMINI_CLI_CALLBACK_PORT);
+        }
 
         try {
-            console.log(`[OAuth Manual Callback] Sending request to local server: ${localUrl.href}`);
             const response = await fetch(localUrl.href);
 
             if (response.ok) {

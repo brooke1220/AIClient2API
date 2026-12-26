@@ -17,6 +17,19 @@ function traceEnum(value, allowed) {
     return allowed.has(normalized) ? normalized : 'unrecognized';
 }
 
+function createResponseInputTextChars(input) {
+    return input.reduce((total, item) => {
+        if (typeof item.content === 'string') return total + item.content.length;
+        if (Array.isArray(item.content)) {
+            return total + item.content.reduce((sum, part) => sum
+                + (['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string' ? part.text.length : 0), 0);
+        }
+        if (item.type === 'function_call_output' && typeof item.output === 'string') return total + item.output.length;
+        if (item.type === 'function_call' && typeof item.arguments === 'string') return total + item.arguments.length;
+        return total;
+    }, 0);
+}
+
 function summarizeRequestShape(input, wire) {
     const system = input.system;
     const modelFields = wire.additionalModelRequestFields;
@@ -49,6 +62,8 @@ function summarizeRequestShape(input, wire) {
     }
     if (responses) {
         shape.wireInstructions = typeof wire.instructions === 'string' && wire.instructions.length > 0;
+        shape.wireInstructionsChars = typeof wire.instructions === 'string' ? wire.instructions.length : 0;
+        shape.wireInputTextChars = createResponseInputTextChars(wire.input);
         shape.wireInputItems = wire.input.length;
         shape.wireToolResults = wire.input.filter(item => item.type === 'function_call_output').length;
         shape.wireReasoningMessages = wire.input.filter(item => item.type === 'reasoning').length;

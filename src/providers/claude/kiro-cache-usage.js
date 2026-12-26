@@ -96,6 +96,7 @@ export function resolveKiroCacheUsage({ inputTokens, outputTokens, nativeUsage, 
     const details = { version: 1, stage: 'final', mode, policy: plan?.policy || null,
         reason: conflict ? 'provider_exceeds_estimated_total' : plan?.reason || null,
         totalInputTokens: input + read + creation,
+        ...(known('reasoning_tokens') && { reasoningTokens: native.reasoning_tokens }),
         totalSource: ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'].every(known)
             ? 'provider' : ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']
                 .some(known) ? 'mixed' : totalSource,
